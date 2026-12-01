@@ -99,7 +99,11 @@ firmware and keys), the TPM emulator (swtpm) and reserved huge pages. A VM that
 needs one is placed only on a node that has it, and refused with that reason
 otherwise. Three more are optional and always pass too, for nodes that will
 use a Ceph cluster (section 4.8): the Ceph client (`ceph` and `rbd`), QEMU's
-RBD driver, and libvirt's secret store.
+RBD driver, and libvirt's secret store. Two more, also optional, are for the
+private network overlay ([section 5.4a](#54a-private-network-overlay-between-nodes)):
+WireGuard (the kernel module and the `wg` tool) and VXLAN (the `vxlan`,
+`sch_ingress` and `cls_flower` kernel modules and an `ip`, `bridge` and `tc`
+that can set it up).
 
 ### 3.3 The node page
 
@@ -110,6 +114,9 @@ RBD driver, and libvirt's secret store.
 - **vCPU ratio**: how many vCPUs the node may carry per CPU thread. Overrides
   the panel-wide ratio ([section 4.6](#46-what-a-node-and-pool-accept)).
 - **NAT ports**: the public port range for NAT VMs ([section 5.6](#56-port-forwards-and-nat-vps)).
+- **Private network overlay**: puts the node in, or takes it out of, the
+  encrypted mesh between nodes, and shows its links
+  ([section 5.4a](#54a-private-network-overlay-between-nodes)).
 - **Dedicated cores**: the host cores (a CPU list such as `4-15`) that VMs
   with dedicated CPUs take one each per vCPU ([section 7.1](#71-vm-hardware)).
   Cores a VM holds must stay in the pool. The node's other VMs still run on
@@ -506,7 +513,8 @@ ever restarted for an address change.
 A VM's **Network cards** card lists each card with its MAC, network and
 addresses. A VM has one card from its creation; staff add another on a pool's
 bridge (a second public network, a private VLAN bridge), and customers add one
-on their own private network in the VM's location, up to four. Each added card
+on their own private network, when it is on the VM's node or reaches it
+([section 5.4b](#54b-private-networks-across-nodes)), up to four. Each added card
 takes one address from that network's pool and is pinned to it by the node's
 anti-spoofing; one card per network. It is added while the VM runs where its
 machine has a free slot (a q35 machine created before has none, and a router's
@@ -578,7 +586,9 @@ the history began are marked as such. See
 ### 5.4 Private networks (VPCs) and managed networks
 
 Customers create **private networks** in their area (`vpc:*` for staff). Each
-lives on one node and so in one region; a VM joins one only on that node. Each
+is created on one node, in one region. A VM joins one on that node, or on
+another node the private network overlay links to it
+([section 5.4b](#54b-private-networks-across-nodes)). Each
 has its own router network namespace on the node, so two customers may both
 use `10.0.0.0/24`; one customer's subnets must not overlap within a region.
 How many one account may hold: Settings, System, Quotas (default 5). The agent
@@ -608,6 +618,221 @@ its filtering as it is, and is refused while a VM there has a VLAN: take the
 VM's VLAN off first, or at its next start it would land on the untagged
 network.
 
+### 5.4a Private network overlay between nodes
+
+Nodes in different sites reach each other over the public internet, so
+traffic of a private network that has VMs on more than one node must not
+travel in the clear. The **private network overlay** is a WireGuard mesh
+between the nodes you enable it on: every pair of enabled nodes has an
+encrypted, authenticated link. It is opt-in per node (`node:update`, on the
+node's page), and a node it is not enabled on is not touched. Until a private
+network spans nodes, nothing uses the links.
+
+**Enabling it on a node** asks for:
+
+- **UDP port** (default 51820), the port the node listens on. It cannot be
+  a port a VM's port forward or NAT port block already holds on that node,
+  nor the VXLAN port (4789). Once the overlay is enabled, no port forward,
+  NAT port block or move of a VM onto the node may take that port.
+- **Endpoint address** (optional): the IPv4 address the other nodes reach
+  this node at. Empty uses the address the panel reaches the node at. Set it
+  when the node sits behind NAT or the panel talks to it over another
+  network.
+
+The node's agent then makes a key pair (the private key stays on the node, in
+a file only root reads; it is never sent to the panel, logged or shown),
+creates the interface `mvw0` with the node's overlay address as a /32, and
+answers with its public key. The panel gives every enabled node the list of
+the others: public key, endpoint, and the peer's overlay address, which is
+the only address accepted from that peer and gets a /32 route over `mvw0`.
+No default route is added and no other interface, address or route is
+changed. A node that does not answer when the list changes is marked
+**Waiting for the node** and gets it at its next check, about a minute after
+it is back; it holds nobody else up. A node whose agent is too old is refused
+with "needs an agent update", and shows **Needs an agent update** if its
+agent was rolled back after it joined ([section 3.5](#35-updating-agents)).
+
+**The overlay range** is where nodes get their overlay addresses, one each
+(default `100.96.0.0/24`). It must lie inside `100.64.0.0/10`, which customer
+private networks (RFC 1918 only) can never use, be between a /16 and a /28,
+and be used nowhere on your network: the panel refuses a range that overlaps
+an IP pool or holds a node's address, and each node refuses one that overlaps
+any of its own addresses or routes. While the overlay is enabled on any node,
+a new IP pool over the range is refused. The range can change only while the
+overlay is enabled on no node.
+
+**Firewall.** The agent keeps five chains of its own on each enabled node:
+
+- `MABURVM-OVERLAY-FWD` (mangle table, first in `FORWARD`) drops traffic
+  *routed* through `mvw0`. Only the node itself talks over the overlay, so a
+  guest behind the node's NAT can never reach another node through it. It is
+  in the mangle table so that no accept in the filter table's `FORWARD`
+  (libvirt's, a floating IP's) comes before it.
+- `MABURVM-OVERLAY-PRE` (mangle table, first in `PREROUTING`) takes only
+  VXLAN (UDP 4789) and ICMP from `mvw0`: another node has no other business
+  here. It matches nothing that did not arrive on `mvw0`, because with
+  `br_netfilter` loaded `PREROUTING` also sees every bridged frame.
+- `MABURVM-OVERLAY-OUT` (mangle table, first in `OUTPUT`) drops what the node
+  itself sends to the overlay range by any way but `mvw0`. Traffic for another
+  node can then never leave on a public interface, whatever the routes say.
+- `MABURVM-OVERLAY-LOCAL` (mangle table, first in `INPUT`) drops VXLAN
+  (UDP 4789) addressed to the node that did not arrive on `mvw0`. The kernel
+  takes VXLAN from any interface, so without it anyone on the internet could
+  put frames into a private network. It also drops packets to or from the
+  overlay range that reach the node itself by any way but `mvw0` or `lo`: a
+  guest, or anything on the node's public segment, cannot reach the node's
+  own overlay address or pose as another node. Traffic to guests is not
+  affected: it is forwarded or bridged, and never passes `INPUT`. So an ISP
+  whose CGNAT subscribers hold addresses in the overlay range still reaches
+  its VMs, but pick a range no subscriber is given anyway: such a subscriber
+  cannot talk to the nodes themselves, and one holding a node's exact overlay
+  address cannot reach VMs that node routes (NAT, private networks). **Anything else on the node that
+  receives VXLAN on UDP 4789 stops receiving it** once the overlay is enabled
+  there; set `MABURVM_VXLAN_PORT` to another port on every node if that is
+  your case ([node-setup.md](node-setup.md#6-agent-settings-reference)).
+- `MABURVM-OVERLAY-IN` (filter table) accepts the UDP port from the other
+  nodes' endpoint addresses only, and VXLAN (UDP 4789) arriving on `mvw0`
+  for private networks across nodes. It is added only when the node's `INPUT`
+  path can drop a packet (a policy other than ACCEPT, or a DROP or REJECT
+  rule reachable from it), and is kept above every rule that can; a node
+  whose `INPUT` accepts everything gets no rule there.
+
+All are checked every five minutes with the VM rules and put back if they
+were flushed; they are put in place before anything else of the overlay, so
+they are back after a reboot even when the WireGuard interface cannot be
+made. A private network's VXLAN interface is never built or kept while they
+cannot be put in place. A firewall the agent cannot see must be opened by you: a
+firewall in front of the node, a provider's security group, or an nftables
+table of your own. The port to open is in
+[node-setup.md](node-setup.md#1-requirements).
+
+**Health.** The node's page lists its link to every other enabled node: Up
+(a handshake in the last five minutes), Starting (enabled or changed in the
+last five minutes), Down, or No recent report (neither node has answered the
+panel lately). **Check now** asks every enabled node at once. A pair that is
+Down raises the alert "Nodes A and B have lost their private network link"
+and closes it when the handshake is back ([section 11.1](#111-alerts)).
+The links do not depend on the panel: each node keeps the mesh up from its
+own saved settings, and rebuilds it by itself after a restart or a reboot.
+
+**Disabling it on a node** removes the interface, its chains and the key
+there, and the other nodes drop the node. It is refused, forced or not,
+while a private network uses the node to reach another
+([section 5.4b](#54b-private-networks-across-nodes)): move or delete those
+VMs first. A node that does not answer is
+refused; **Take it out without the node** then makes the others drop it at
+once (use it for a node that is gone or no longer trusted). Enabling the
+node again gives it the same key if it still has one, a new one otherwise.
+Removing a node from the panel takes it out of the mesh the same way.
+Setting it up and testing it on two nodes is in
+[runbooks.md](runbooks.md#11-private-network-overlay-between-nodes).
+
+### 5.4b Private networks across nodes
+
+A private network may have VMs on **any node the overlay is enabled on**,
+provided the node it was created on has the overlay too. Nothing is switched
+on for this: a network stays on its own node, exactly as before, until a VM
+of it is placed on a second node.
+
+**Placing a VM.**
+
+- With no node and no region asked for, a VM ordered into a private network
+  goes to the network's own node, as always.
+- Staff pick the node on the create-VM page: the network's address pool is
+  offered on its own node and on every node it can reach. Over the API,
+  `node_id` with `vpc_id` (or the network's pool).
+- A customer picks a region. The network is offered in its own region and in
+  every region with a node it can reach, and placement chooses among those
+  nodes.
+- A second card on a private network
+  ([section 5.1a](#51a-network-cards-and-mac-addresses)) follows the same rule.
+- A node the network cannot reach is refused with the reason: the overlay is
+  not enabled on that node, on the network's own node or on a node that already
+  has VMs of it; or the overlay on the node asked for is not in working order.
+
+**What is built.** The first VM on a second node makes the network span:
+
+- The network gets a **VXLAN network id** (from 4096 up, never used twice),
+  kept for good.
+- Every node with a VM of the network has the network built there: the guest
+  bridge `mvb<id>`, the router namespace `mvpc-<id>`, and a VXLAN interface
+  `mvx<id>` that is a port of that bridge and of no other. The interface sends
+  from the node's overlay address to the other nodes' overlay addresses, so
+  its traffic only ever travels inside the WireGuard overlay.
+- Nothing is learned from the tunnel. Each node is told which other nodes
+  have VMs of the network (broadcasts go to each of them) and the MAC of each
+  VM on them, and is told again when a VM is created, moved or deleted.
+- **Each node has the network's gateway**, with the same address and the same
+  MAC. A VM always uses the gateway of the node it is on and reaches the
+  internet from that node's own public address; nothing is carried to another
+  site just to leave from there. To keep it that way the VXLAN interface
+  drops, in both directions, every frame from or to the gateway's MAC, ARP
+  about the gateway's address, and DHCP: each node answers DHCP for its own
+  VMs only. These are `tc` filters on the VXLAN interface itself, which need
+  no bridge netfilter (`br_netfilter`) and go away with the interface.
+  The gateway of the network's first node changes to the shared MAC when the
+  network first spans; its guests are told at once (a gratuitous ARP).
+- When the last VM of the network leaves a node (deleted or moved), the
+  network is taken off that node within a few minutes: VXLAN interface,
+  bridge, namespace and leases. Its own node always keeps it.
+
+Each node saves this and puts it back by itself after a reboot or an agent
+restart, and checks it every five minutes.
+
+**MTU.** The path between two sites carries 1500 bytes. WireGuard takes 80 of
+them (60 over IPv4) and VXLAN 50, which leaves **1370** for a guest's packet.
+From the moment a network spans, its guests are told an MTU of 1370: by DHCP
+(option 26) and in the network config a VM is created or reinstalled with.
+The private network page shows it.
+
+- A VM that was **already there** keeps the MTU it has (1500) until it asks
+  DHCP again, at its next boot, or until someone sets it in the guest
+  (`ip link set dev eth0 mtu 1370`, or the system's network settings). A VM
+  with a fixed address written at creation needs the setting changed in the
+  guest or a reinstall. Windows guests do not take the MTU from DHCP.
+- **A guest still at 1500 keeps working.** A packet of its that is too large
+  for the tunnel is sent between the nodes in two pieces and put together
+  again at the other end, and on kernel 5.9 or later a sender that forbids
+  splitting is told the size that fits. That costs speed on large transfers
+  between the two sites (twice the packets), nothing else; traffic to the
+  internet and to VMs on the same node is not affected.
+- If you lowered `MABURVM_OVERLAY_MTU` on any node, set `MABURVM_VPC_MTU` in
+  the panel's environment (`.env.production`, then recreate the panel
+  container) to the lowest of those values less 50, before the first network
+  spans. A network that already spans keeps the MTU it was given.
+
+**Moving VMs.** A VM of a private network moves, live or offline, and is
+drained, to any node the network can reach
+([section 10](#10-moving-vms-and-draining-nodes)); any other destination is
+refused with the reason. The network is built on the destination and linked
+before the VM arrives, and the node it left is cleaned up afterwards.
+Recovering a VM of a private network from a node that went down is still
+refused; restore its backup as a new VM.
+
+**Floating IPs.** A floating IP's range is routed to the nodes of its pool
+only, so a VM's floating IP stays on the VM's node: attaching one whose range
+is not on the VM's node is refused, and a VM with a floating IP attached does
+not move (detach it first). On each node the VMs of a private network leave
+through that node; a floating IP changes that for its own node only.
+
+**Isolation.** One network id, one VXLAN interface and one bridge per private
+network; two customers with the same subnet on the same nodes never see each
+other. Guests and the routers of private networks cannot reach the overlay
+range, and VXLAN is accepted from the overlay only (section 5.4a).
+Anti-spoofing and the per-VM firewall on each VM's own port are unchanged.
+A private network's address pool is listed on every node it is built on, but
+is never picked automatically: not for an order, an imported VM, or an extra
+address given without a pool named (an IP request granted by itself, say).
+Only a VM placed in that network, or a card added to it, takes an address
+from it.
+
+**What it needs on a node**, beyond the overlay itself: the `vxlan`,
+`sch_ingress` and `cls_flower` kernel modules and the `ip`, `bridge` and `tc`
+commands. The host checks report them ([section 3.2](#32-host-checks)).
+
+Testing it on two nodes with throwaway VMs is in
+[runbooks.md](runbooks.md#12-private-networks-across-nodes).
+
 ### 5.5 Floating IPs
 
 **Floating IPs** (`floating_ip:read`, `floating_ip:update`,
@@ -616,7 +841,8 @@ host and forwarded to a VM's own address, so it moves between VMs of the same
 node without touching either guest. It is kept when its VM is deleted.
 
 - It stays within one node's address block (nodes sit on different networks),
-  and its pool must have a bridge.
+  and its pool must have a bridge. Attaching it to a VM on a node its pool is
+  not available on is refused.
 - **Inbound** forwards traffic to the VM, which still sends from its own
   address. **Full** also makes the VM send as the floating IP; only for a VM
   on a private address.
@@ -1109,7 +1335,8 @@ node from its page. Both need the current agent on both nodes. A running VM
 moves live (a pause of about a second at the end), a stopped one offline. The
 VM stays on its node until it runs on the new one; a failed or cancelled move
 leaves it where it was. **Check** shows before anything starts why a VM cannot
-move: floating IPs or a private network, snapshots, an ISO, rescue mode, a
+move: floating IPs, a private network that cannot reach the destination
+([section 5.4b](#54b-private-networks-across-nodes)), snapshots, an ISO, rescue mode, a
 running backup, a pool or port the destination lacks, no room, dedicated cores
 or a virtual TPM (both belong to the node), huge pages or UEFI firmware the
 destination lacks, or a different CPU for a live move of a `host-passthrough`
@@ -1200,7 +1427,7 @@ address from the other node's pool, the old address is released, a floating IP
 from an unreachable pool is detached (it stays the customer's), IPv6 from one
 is released, and the guest is given the new address the way an address change
 does (section 5.1). Tell the customer. A VM with more than one network card,
-or in a private network (which exists on one node only), is not recovered this
+or in a private network, is not recovered this
 way: restore its backup as a new VM (section 9.3).
 
 **The node must really be off.** A node the panel cannot reach may still be
@@ -1277,6 +1504,7 @@ there, alerts are only listed.
 | Job failed | any other background job fails for good |
 | Node keeps losing VM network rules | the agent had to put VM firewall, anti-spoofing or NAT rules back three times within an hour |
 | A VM keeps crashing | a VM set to restart on crash crashed twice within an hour (warning), or four times, after which its node leaves it off (critical) |
+| Two nodes lose their private network link | two nodes of the private network overlay have had no handshake for five minutes (section 5.4a) |
 
 Delivery is by email (to the recipients listed, through the SMTP server) and by
 webhook in JSON, Slack or Discord format, optionally signed. An alert is sent

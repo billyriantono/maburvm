@@ -58,6 +58,8 @@ var resourceTypes = []struct{ seg, rt string }{
 	{"/api-keys", "API_KEY"},
 	{"/support-access", "SUPPORT_ACCESS"},
 	{"/import/sources", "IMPORT"},
+	// The private network overlay is a node setting, range and checks included.
+	{"/overlay", "NODE"},
 	{"/notes", "STAFF_NOTE"},
 	{"/announcements", "ANNOUNCEMENT"},
 	{"/maintenance", "MAINTENANCE"},

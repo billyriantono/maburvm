@@ -556,7 +556,9 @@ func (m *MigrationService) recordBlockers(ctx context.Context, vm *models.VM, bl
 	if len(floating) > 0 {
 		block("floating IP %s is attached; floating IPs live on one node, so detach it first", strings.Join(hostAddrs(floating), ", "))
 	}
-	if networks := vmPrivateNetworks(ctx, m.db, vm.ID); len(networks) > 0 {
+	// A customer's private network (VPC) is checked against the destination:
+	// it may reach other nodes. Any other private network is on one node.
+	if networks := vmPrivateNetworks(ctx, m.db, vm.ID, false); len(networks) > 0 {
 		block("the VM is in private network %s, which exists on one node only", strings.Join(networks, ", "))
 	}
 	if vm.RescueMode {
@@ -579,14 +581,19 @@ func (m *MigrationService) recordBlockers(ctx context.Context, vm *models.VM, bl
 	}
 }
 
-// vmPrivateNetworks names the private networks a VM has an address in. Each
-// exists on one node only.
-func vmPrivateNetworks(ctx context.Context, db *gorm.DB, vmID string) []string {
+// vmPrivateNetworks names the private networks a VM has an address in. vpcs
+// says whether customers' own (VPCs) count: those may reach other nodes
+// through the overlay, every other kind exists on one node only.
+func vmPrivateNetworks(ctx context.Context, db *gorm.DB, vmID string, vpcs bool) []string {
 	var networks []string
-	db.WithContext(ctx).Table("ip_addresses a").Select("DISTINCT m.name").
+	q := db.WithContext(ctx).Table("ip_addresses a").Select("DISTINCT m.name").
 		Joins("JOIN ip_pools p ON p.id = a.pool_id").
 		Joins("JOIN managed_networks m ON m.bridge = p.bridge AND m.deleted_at IS NULL").
-		Where("a.vm_id = ? AND a.deleted_at IS NULL AND p.bridge <> ''", vmID).Pluck("m.name", &networks)
+		Where("a.vm_id = ? AND a.deleted_at IS NULL AND p.bridge <> ''", vmID)
+	if !vpcs {
+		q = q.Where("m.type <> ?", NetworkTypeVPC)
+	}
+	q.Pluck("m.name", &networks)
 	return networks
 }
 
@@ -600,7 +607,8 @@ type missingPool struct {
 
 // vmPoolsNotOn lists the pools the VM's addresses and IPv6 prefix come from
 // that are not available on nodeID: addresses from them would not reach the VM
-// there. floating counts the pools of its floating IPs too.
+// there. floating counts the pools of its floating IPs too. A VPC's pool is
+// left out: whether the VPC reaches the node is VPCMoveBlockers' question.
 func vmPoolsNotOn(ctx context.Context, db *gorm.DB, vmID, nodeID string, floating bool) ([]missingPool, error) {
 	skip := models.IPDeliveryFloating
 	if floating {
@@ -612,9 +620,21 @@ func vmPoolsNotOn(ctx context.Context, db *gorm.DB, vmID, nodeID string, floatin
 			UNION SELECT pool_id FROM vm_ipv6_prefixes WHERE vm_id = ?)
 		AND NOT (EXISTS (SELECT 1 FROM ip_pool_nodes j WHERE j.pool_id = p.id AND j.node_id = ?) OR COALESCE(p.node_id = ?, false)
 			OR (p.node_id IS NULL AND NOT EXISTS (SELECT 1 FROM ip_pool_nodes j WHERE j.pool_id = p.id)))
+		AND NOT EXISTS (SELECT 1 FROM managed_networks m WHERE m.bridge = p.bridge AND m.bridge <> '' AND m.type = ? AND m.deleted_at IS NULL)
 		ORDER BY p.name`,
-		vmID, skip, vmID, nodeID, nodeID).Scan(&pools).Error
+		vmID, skip, vmID, nodeID, nodeID, NetworkTypeVPC).Scan(&pools).Error
 	return pools, err
+}
+
+// poolReachesNode reports whether an address pool is available on a node:
+// the same rule vmPoolsNotOn applies to a VM's own addresses.
+func poolReachesNode(ctx context.Context, db *gorm.DB, poolID, nodeID string) (bool, error) {
+	var n int64
+	err := db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM ip_pools p WHERE p.id = ?
+		AND (EXISTS (SELECT 1 FROM ip_pool_nodes j WHERE j.pool_id = p.id AND j.node_id = ?) OR COALESCE(p.node_id = ?, false)
+			OR (p.node_id IS NULL AND NOT EXISTS (SELECT 1 FROM ip_pool_nodes j WHERE j.pool_id = p.id)))`,
+		poolID, nodeID, nodeID).Scan(&n).Error
+	return n > 0, err
 }
 
 func hostAddrs(in []string) []string {
@@ -677,9 +697,14 @@ func forwardsBlockedOn(ctx context.Context, db *gorm.DB, vmID, nodeID string) ([
 		Where("m.node_id = ? AND m.id <> ? AND h.verified_at IS NOT NULL", nodeID, vmID).Count(&routed).Error; err != nil {
 		return nil, err
 	}
+	overlay := overlayPort(ctx, db, nodeID)
 	var out []models.PortForward
 	for _, f := range mine {
 		var n int64
+		if overlay > 0 && f.ExternalPort == overlay {
+			out = append(out, f)
+			continue
+		}
 		if err := q.Model(&models.PortForward{}).Where("node_id = ? AND vm_id <> ? AND external_port = ? AND protocol = ?",
 			nodeID, vmID, f.ExternalPort, f.Protocol).Count(&n).Error; err != nil {
 			return nil, err
@@ -914,6 +939,14 @@ func (m *MigrationService) destinationChecks(ctx context.Context, f *srcFacts, d
 		for _, p := range pools {
 			chk.block("address pool %s is not available on node %s, so the VM's address would not reach it there", p.Name, dst.Name)
 		}
+	}
+	// Its private networks follow it only to a node they can reach.
+	for _, why := range VPCMoveBlockers(ctx, m.db, f.vm.ID, dst.ID) {
+		chk.block("%s", why)
+	}
+	for _, net := range vmVPCs(ctx, m.db, f.vm.ID) {
+		chk.warn("private network %s then has VMs on more than one node: they talk through the encrypted overlay between the nodes, which carries %d-byte packets. A guest still set to an MTU of 1500 keeps working, more slowly, until its MTU is lowered",
+			net.Name, vpcSpanMTU())
 	}
 	var unmanaged int64
 	m.db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM networks n WHERE n.vm_id = ? AND n.deleted_at IS NULL
@@ -1314,6 +1347,11 @@ func (m *MigrationService) finish(ctx context.Context, row *models.VMMigration, 
 		"status": st, "error": errMsg, "note": row.Note, "phase": row.Phase, "finished_at": now, "updated_at": now,
 	}).Error; err != nil {
 		m.logger.ErrorContext(ctx, "could not record the end of a move", "migration_id", row.ID, "error", err)
+	}
+	// Wherever the VM ended up, its private networks follow: the node it
+	// left (or never reached) is cleaned up and the others learn where it is.
+	if err := m.vms.syncVMNetworks(context.WithoutCancel(ctx), row.VMID, ""); err != nil {
+		m.logger.WarnContext(ctx, "a moved VM's private networks are not in line on every node yet; the next check tries again", "vm_id", row.VMID, "error", err)
 	}
 }
 

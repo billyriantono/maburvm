@@ -23,6 +23,7 @@ const KINDS: { kind: AlertKind; label: string; help: string }[] = [
   { kind: "network_drift", label: "A node keeps losing VM network rules", help: "Its agent had to put VM firewall, spoofing or NAT rules back three times within an hour." },
   { kind: "vm_crash", label: "A VM keeps crashing", help: "A VM set to restart on crash crashed twice within an hour, or so often that its node stopped starting it." },
   { kind: "abuse", label: "A guest is attacking or under attack", help: "A guest went over a threshold of the abuse policy, or the policy acted on one. See Abuse." },
+  { kind: "overlay_link", label: "Two nodes lose their private network link", help: "No handshake between two nodes of the private network overlay for five minutes. Also tells you when it is back." },
 ]
 
 const ALL_ON = Object.fromEntries(KINDS.map((k) => [k.kind, true])) as Record<AlertKind, boolean>

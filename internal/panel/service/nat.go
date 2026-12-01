@@ -138,6 +138,9 @@ func allocateNATPortBlockTx(ctx context.Context, tx *gorm.DB, nodeID, vmID strin
 	for _, p := range forwarded {
 		taken = append(taken, [2]int{p, p})
 	}
+	if p := overlayPort(ctx, tx, nodeID); p > 0 {
+		taken = append(taken, [2]int{p, p})
+	}
 	start, ok := FindPortBlock(rng.NATPortStart, rng.NATPortEnd, size, taken)
 	if !ok {
 		return nil, ErrNATPortsExhausted

@@ -495,26 +495,34 @@ func (s *VMService) CreateVM(ctx context.Context, req *CreateVMRequest) (*Create
 		}
 	}
 
-	// Resolve a VPC placement BEFORE node selection: a VPC lives in a router
-	// namespace on ONE node, so it dictates where the VM goes. Doing this after
-	// selection let the scheduler pick a different host, and the VM was then
-	// rejected for using a pool that node cannot reach.
+	// Resolve a VPC placement BEFORE node selection: a VPC dictates where the
+	// VM may go. Doing this after selection let the scheduler pick a host the
+	// VPC is not on, and the VM was then rejected for using a pool that node
+	// cannot reach.
+	//
+	// With no node or region asked for, that is the VPC's own node, as it
+	// always was. A node staff chose, or a region other than the VPC's own,
+	// is taken when the VPC can reach it through the private network overlay;
+	// otherwise the order is refused rather than silently placed in a city
+	// the customer did not choose.
 	if req.VPCID != "" {
-		poolID, vpcNode, verr := s.vpcPoolForUser(ctx, req.UserID, req.VPCID)
+		poolID, vpc, verr := s.vpcPoolForUser(ctx, req.UserID, req.VPCID)
 		if verr != nil {
 			return nil, verr
 		}
-		// A private network does NOT span regions, so a VM cannot be in one region
-		// and in a network that lives in another. Refuse rather than silently
-		// honouring one and discarding the other — the VM would come up in a city
-		// the customer did not choose, and nothing would say so.
+		regionID := ""
 		if orderRegion != nil {
-			var vpcNodeRegion *string
-			if err := s.db.WithContext(ctx).Model(&models.Node{}).
-				Select("region_id").Where("id = ?", vpcNode).Scan(&vpcNodeRegion).Error; err == nil &&
-				vpcNodeRegion != nil && *vpcNodeRegion != orderRegion.ID {
-				return nil, ErrVPCWrongRegion
+			regionID = orderRegion.ID
+		}
+		vpcNode, perr := s.vpcService.PlaceVM(ctx, vpc, req.NodeID, regionID, func(nodes []models.Node) (string, error) {
+			id, err := s.placeVMTier(ctx, nodes, req.Resources, true, storageTier, dedicated)
+			if errors.Is(err, ErrNoAvailableNodes) {
+				return "", ErrRegionNoCapacity
 			}
+			return id, err
+		})
+		if perr != nil {
+			return nil, perr
 		}
 		req.IPPoolID = poolID
 		req.AutoAssignIP = false
@@ -599,6 +607,9 @@ func (s *VMService) CreateVM(ctx context.Context, req *CreateVMRequest) (*Create
 	// for the node until one yields a free address. With neither, the VM gets no
 	// managed public IP (an admin deliberately choosing a NAT/private setup).
 	var poolCandidates []string
+	// joinedVPC is the private network, if any, whose nodes must be brought
+	// in line once the VM is on record.
+	joinedVPC := ""
 	if req.IPPoolID != "" {
 		// Even an explicitly-chosen pool must have a bridge, or the VM gets the
 		// node's default NAT bridge (virbr0) — which doesn't exist on most KVM
@@ -613,6 +624,13 @@ func (s *VMService) CreateVM(ctx context.Context, req *CreateVMRequest) (*Create
 			}
 			if pool == nil || pool.Bridge == "" {
 				return nil, ErrPoolHasNoBridge
+			}
+			// A private network's pool: the node must be one the network can
+			// have VMs on, and the network is built there before the VM is.
+			if s.vpcService != nil {
+				if joinedVPC, err = s.vpcService.mn.JoinPoolNode(ctx, pool.Bridge, nodeID); err != nil {
+					return nil, err
+				}
 			}
 			if natSize > 0 && !pool.NAT {
 				return nil, fmt.Errorf("%w: a NAT plan's VMs take their address from a NAT pool", ErrNoNATPool)
@@ -653,8 +671,14 @@ func (s *VMService) CreateVM(ctx context.Context, req *CreateVMRequest) (*Create
 		// (its default route). Allocating from a bridge-less pool would give the VM
 		// an address but leave it on the node's NAT bridge (virbr0) — unreachable
 		// from the internet — which is exactly the silent-failure we're avoiding.
+		// A customer's private network is never anyone's automatic choice:
+		// the VM would land on that customer's bridge.
+		private, err := vpcBridges(ctx, s.db)
+		if err != nil {
+			return nil, err
+		}
 		for i := range pools {
-			if pools[i].Bridge != "" && pools[i].Gateway != "" && !pools[i].NAT {
+			if pools[i].Bridge != "" && pools[i].Gateway != "" && !pools[i].NAT && !private[pools[i].Bridge] {
 				poolCandidates = append(poolCandidates, pools[i].ID)
 			}
 		}
@@ -1019,6 +1043,17 @@ func (s *VMService) CreateVM(ctx context.Context, req *CreateVMRequest) (*Create
 		return nil, merr
 	} else if mac != "" {
 		params["mac_address"] = mac
+	}
+
+	// A private network that now has VMs on more than one node: every such
+	// node learns of the others, and of this VM's card, before the VM starts.
+	if joinedVPC != "" {
+		if err := s.vpcService.mn.SyncVPCFor(ctx, joinedVPC, nodeID); err != nil {
+			if delErr := s.cleanupVMAllocation(ctx, vm.ID, true); delErr != nil {
+				s.logger.ErrorContext(ctx, "failed to roll back VM creation after its private network could not be linked", "vm_id", vm.ID, "error", delErr)
+			}
+			return nil, err
+		}
 	}
 
 	sealJobSecrets(params)
@@ -1692,24 +1727,33 @@ func (s *VMService) fillVMRegions(ctx context.Context, vms []models.VM) {
 // SetVPCService wires tenant VPC lookups for VM placement.
 func (s *VMService) SetVPCService(v *VPCService) { s.vpcService = v }
 
+// syncVMNetworks brings the nodes of a VM's private networks in line with
+// where the VM is; see ManagedNetworkService.SyncVMNetworks.
+func (s *VMService) syncVMNetworks(ctx context.Context, vmID, mustNode string) error {
+	if s.vpcService == nil {
+		return nil
+	}
+	return s.vpcService.mn.SyncVMNetworks(ctx, vmID, mustNode)
+}
+
 // vpcPoolForUser resolves a tenant's VPC to the private IP pool its VMs draw
 // from, refusing a VPC the user does not own.
-func (s *VMService) vpcPoolForUser(ctx context.Context, userID, vpcID string) (string, string, error) {
+func (s *VMService) vpcPoolForUser(ctx context.Context, userID, vpcID string) (string, *models.ManagedNetwork, error) {
 	if s.vpcService == nil {
-		return "", "", fmt.Errorf("VPC support is not configured")
+		return "", nil, fmt.Errorf("VPC support is not configured")
 	}
 	vpc, err := s.vpcService.Get(ctx, userID, vpcID)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	if vpc.Bridge == "" || vpc.NodeID == nil || *vpc.NodeID == "" {
-		return "", "", fmt.Errorf("VPC %q is not provisioned on a node yet", vpc.Name)
+		return "", nil, fmt.Errorf("VPC %q is not provisioned on a node yet", vpc.Name)
 	}
 	var pool models.IPPool
 	if err := s.db.WithContext(ctx).Where("bridge = ?", vpc.Bridge).First(&pool).Error; err != nil {
-		return "", "", fmt.Errorf("VPC %q has no address pool", vpc.Name)
+		return "", nil, fmt.Errorf("VPC %q has no address pool", vpc.Name)
 	}
-	return pool.ID, *vpc.NodeID, nil
+	return pool.ID, vpc, nil
 }
 
 // GetVMOwner returns the user ID that owns the given VM. It is a cheap lookup

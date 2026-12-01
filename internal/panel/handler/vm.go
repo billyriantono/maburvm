@@ -574,6 +574,9 @@ func (h *VMHandler) CreateVM(c echo.Context) error {
 			return c.JSON(http.StatusBadRequest, map[string]interface{}{
 				"error": "Bad Request", "message": err.Error(),
 			})
+		// The node cannot carry the private network; the text says why.
+		case errors.Is(err, service.ErrVPCNode):
+			return c.JSON(http.StatusConflict, map[string]interface{}{"error": "Conflict", "message": err.Error()})
 		case errors.Is(err, service.ErrVPCNotFound):
 			return c.JSON(http.StatusNotFound, map[string]interface{}{
 				"error":   "Not Found",

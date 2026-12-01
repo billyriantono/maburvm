@@ -240,8 +240,8 @@ func (m *MigrationService) recoveryFactsOf(ctx context.Context, vm *models.VM, s
 	if queue.RestoreActive(ctx, m.db, vm.ID) {
 		block("a backup or snapshot is being restored to the VM")
 	}
-	if nets := vmPrivateNetworks(ctx, m.db, vm.ID); len(nets) > 0 {
-		block("the VM is in private network %s, which exists on its own node only; restore its backup as a new VM instead", strings.Join(nets, ", "))
+	if nets := vmPrivateNetworks(ctx, m.db, vm.ID, true); len(nets) > 0 {
+		block("the VM is in private network %s, which is not carried to another node by a recovery; restore its backup as a new VM instead", strings.Join(nets, ", "))
 	}
 
 	var extra []models.VMDisk

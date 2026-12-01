@@ -672,6 +672,9 @@ func (s *Server) setupVMRoutes(g *echo.Group) {
 	// Existing Ceph clusters staff register and enable on nodes. Nothing is
 	// done on a node until then.
 	handler.RegisterCephRoutes(s.echo, service.NewCephService(s.db, vmService, s.alertsInstance()), s.db)
+	// The private network overlay: a WireGuard mesh between the nodes staff
+	// enable it on. Nothing is done on a node until then.
+	handler.RegisterOverlayRoutes(s.echo, service.NewOverlayService(s.db, vmService, s.alertsInstance()), s.db)
 
 	// Several VMs at once from the admin list; a VM's delete lock and tags,
 	// and staff notes on VMs and accounts.
@@ -715,6 +718,12 @@ func (s *Server) setupVMRoutes(g *echo.Group) {
 	vpcService := service.NewVPCService(s.db, service.NewIPAMService(s.db, repository.NewIPAMRepository(s.db)))
 	handler.RegisterVPCRoutes(s.echo, handler.NewVPCHandler(vpcService), s.db)
 	vmService.SetVPCService(vpcService)
+	// A VPC may have VMs on any node the overlay is enabled on. The overlay
+	// stays on a node such a VPC uses, and a VPC's guests are sent their
+	// leases again when it first spans (its pool then tells a smaller MTU).
+	service.OverlayInUse = service.VPCOverlayInUse
+	service.VPCPoolChanged = service.NewNetworkService(s.db, repository.NewNetworkRepository(s.db),
+		repository.NewFirewallRepository(s.db), repository.NewVMRepository(s.db), repository.NewNodeRepository(s.db), s.riverClient).ResyncPoolSettled
 
 	// Real-time VM status stream (SSE), consumed by the dashboard via the web BFF.
 	eventsHandler := handler.NewEventsHandler(vmService)

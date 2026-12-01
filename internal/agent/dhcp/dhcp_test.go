@@ -68,3 +68,22 @@ func TestManagerOneServerPerBridgeAndNoDoubleLease(t *testing.T) {
 		t.Fatalf("status: %v", st)
 	}
 }
+
+// A private network that spans nodes tells its guests a smaller MTU (option
+// 26); every other subnet is served as before, with no MTU option at all.
+func TestConfigTellsTheMTUOnlyWhereOneIsSet(t *testing.T) {
+	got := Config("mvb1234abcd", "/run/x.pid", []Host{
+		{Bridge: "mvb1234abcd", MAC: "52:54:00:00:00:01", IP: "10.0.0.5", Prefix: 24, Gateway: "10.0.0.1", MTU: 1370},
+		{Bridge: "mvb1234abcd", MAC: "52:54:00:00:00:02", IP: "10.0.0.6", Prefix: 24, Gateway: "10.0.0.1", MTU: 1370},
+	})
+	if strings.Count(got, "dhcp-option=tag:s0,option:mtu,1370\n") != 1 || strings.Count(got, "dhcp-range=") != 1 {
+		t.Fatalf("one subnet with one MTU option expected:\n%s", got)
+	}
+	plain := Config("br0", "/run/x.pid", []Host{{Bridge: "br0", MAC: "52:54:00:00:00:01", IP: "192.0.2.5", Prefix: 24, Gateway: "192.0.2.1"}})
+	if strings.Contains(plain, "option:mtu") {
+		t.Fatalf("a subnet with no MTU set must get no MTU option:\n%s", plain)
+	}
+	if err := (Host{Bridge: "br0", MAC: "52:54:00:00:00:01", IP: "192.0.2.5", Prefix: 24, MTU: 100}).validate(); err == nil {
+		t.Fatal("an MTU no DHCP client must accept was taken")
+	}
+}

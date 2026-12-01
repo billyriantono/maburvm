@@ -709,9 +709,12 @@ func linuxNetwork(mac string, n guestNet) guestos.LinuxNetwork {
 	}
 }
 
-// guestNetworkFile is the systemd-networkd unit giving a guest one address.
-func guestNetworkFile(mac, ip string, prefix int, gateway string, v6 guestIPv6, dns []string) string {
-	return guestos.NetworkdUnit(linuxNetwork(mac, guestNet{IP: ip, Prefix: prefix, Gateway: gateway, V6: v6, DNS: dns}))
+// guestNetworkFile is the systemd-networkd unit giving a guest one address;
+// mtu 0 leaves the guest's default.
+func guestNetworkFile(mac, ip string, prefix int, gateway string, v6 guestIPv6, dns []string, mtu int) string {
+	n := linuxNetwork(mac, guestNet{IP: ip, Prefix: prefix, Gateway: gateway, V6: v6, DNS: dns})
+	n.MTU = mtu
+	return guestos.NetworkdUnit(n)
 }
 
 // guestAnnounceUnit makes the guest announce its address after boot.
@@ -1138,7 +1141,7 @@ func guestExec(domainName, script string, timeout time.Duration) (string, error)
 	return "", &guestScriptError{code: -1, stderr: fmt.Sprintf("it was still running after %s", timeout)}
 }
 
-func injectGuestConfig(diskPath, hostname string, vmCfg libvirt.VMConfig, rootPassword, sshKey, userData string) error {
+func injectGuestConfig(diskPath, hostname string, vmCfg libvirt.VMConfig, rootPassword, sshKey, userData string, mtu int) error {
 	if _, err := exec.LookPath("virt-customize"); err != nil {
 		return fmt.Errorf("virt-customize not found (install libguestfs-tools): %w", err)
 	}
@@ -1198,7 +1201,7 @@ func injectGuestConfig(diskPath, hostname string, vmCfg libvirt.VMConfig, rootPa
 		}
 		tmpNet = f.Name()
 		if _, err := f.WriteString(guestNetworkFile(vmCfg.MACAddress, vmCfg.IPAddress, vmCfg.Netmask, vmCfg.Gateway,
-			guestIPv6From(vmCfg.IPv6Address, vmCfg.IPv6Gateway, vmCfg.IPv6DNS), vmCfg.DNS)); err != nil {
+			guestIPv6From(vmCfg.IPv6Address, vmCfg.IPv6Gateway, vmCfg.IPv6DNS), vmCfg.DNS, mtu)); err != nil {
 			f.Close()
 			os.Remove(tmpNet)
 			return fmt.Errorf("failed to write staged network config: %w", err)
@@ -1873,6 +1876,7 @@ func (s *NodeAgentService) provisionVM(req *pb.VMCommandRequest, restored *[]*pb
 		IPv6Address:  vmCfg.IPv6Address,
 		IPv6Gateway:  vmCfg.IPv6Gateway,
 		IPv6DNS:      vmCfg.IPv6DNS,
+		MTU:          guestMTU(cfg.NetworkConfig),
 		SSHPublicKey: cfg.SshPublicKey,
 		Password:     cfg.RootPassword,
 		UserData:     cfg.UserData,
@@ -1891,7 +1895,7 @@ func (s *NodeAgentService) provisionVM(req *pb.VMCommandRequest, restored *[]*pb
 	// belt-and-suspenders for images where it does work. Best-effort: on failure
 	// we log and still create the VM (it just may lack static networking).
 	if osType == guestos.Linux && !blank {
-		if err := injectGuestConfig(diskPath, hostname, vmCfg, cfg.RootPassword, cfg.SshPublicKey, cfg.UserData); err != nil {
+		if err := injectGuestConfig(diskPath, hostname, vmCfg, cfg.RootPassword, cfg.SshPublicKey, cfg.UserData, guestMTU(cfg.NetworkConfig)); err != nil {
 			log.Printf("[NodeAgent] guest config injection failed for VM %s (guest may lack static networking): %v", req.VmId, err)
 		}
 	}
@@ -2331,6 +2335,7 @@ func (s *NodeAgentService) rebuildVM(req *pb.VMCommandRequest) error {
 		IPv6Address:  v6.Address,
 		IPv6Gateway:  v6.Gateway,
 		IPv6DNS:      v6.DNS,
+		MTU:          guestMTU(cfg.NetworkConfig),
 		SSHPublicKey: cfg.SshPublicKey,
 		Password:     cfg.RootPassword,
 		UserData:     cfg.UserData,
@@ -2354,7 +2359,7 @@ func (s *NodeAgentService) rebuildVM(req *pb.VMCommandRequest) error {
 		prepare = func(diskPath string) error {
 			vmCfg := libvirt.VMConfig{MACAddress: mac, IPAddress: ip, Netmask: prefix, Gateway: gateway,
 				IPv6Address: v6.Address, IPv6Gateway: v6.Gateway, IPv6DNS: v6.DNS, DNS: dns}
-			if ierr := injectGuestConfig(diskPath, hostname, vmCfg, cfg.RootPassword, cfg.SshPublicKey, cfg.UserData); ierr != nil {
+			if ierr := injectGuestConfig(diskPath, hostname, vmCfg, cfg.RootPassword, cfg.SshPublicKey, cfg.UserData, guestMTU(cfg.NetworkConfig)); ierr != nil {
 				log.Printf("[NodeAgent] guest config injection failed for reinstalled VM %s (guest may lack static networking): %v", req.VmId, ierr)
 			}
 			return nil
@@ -4370,9 +4375,17 @@ func dhcpHosts(vmID string, ifaces []*pb.NetworkInterface, primary *pb.NetworkIn
 			continue
 		}
 		out = append(out, dhcp.Host{Bridge: nic.Bridge, MAC: strings.ToLower(nic.MAC), IP: iface.IpAddress, Prefix: int(iface.Netmask),
-			Gateway: iface.Gateway, DNS: iface.Dns})
+			Gateway: iface.Gateway, DNS: iface.Dns, MTU: int(iface.Mtu)})
 	}
 	return out
+}
+
+// guestMTU is the MTU the panel asks for on the VM's first card; 0 is none.
+func guestMTU(nc *pb.VMNetworkConfig) int {
+	if ifaces := nc.GetInterfaces(); len(ifaces) > 0 {
+		return int(ifaces[0].GetMtu())
+	}
+	return 0
 }
 
 // guestNetFromRequest is the addressing configure_guest writes into the guest:
@@ -5497,9 +5510,21 @@ func (s *NodeAgentService) ConfigureVPC(ctx context.Context, req *pb.VPCRequest)
 	}
 	// Kept so a reboot rebuilds it before its guests start; and a bridge that
 	// had to be recreated gets the running guests' taps back.
-	updateVPC(vpcStatePath(), currentBootID(), vpcID, &savedVPC{Subnet: subnet, Gateway: gateway})
+	saved := savedVPC{Subnet: subnet, Gateway: gateway, VNI: int(req.GetVni()), GatewayMAC: req.GetGatewayMac(),
+		Peers: req.GetPeers(), RemoteMACs: req.GetRemoteMacs()}
+	updateVPC(vpcStatePath(), currentBootID(), vpcID, &saved)
 	reattachVPCTaps(map[string]bool{bridge: true})
-	return &pb.VPCResponse{Success: true, Bridge: bridge, RouterNetns: network.VPCNetnsName(vpcID)}, nil
+	resp := &pb.VPCResponse{Success: true, Bridge: bridge, RouterNetns: network.VPCNetnsName(vpcID)}
+	// The link to the other nodes that host the VPC, when it has VMs there.
+	vni, err := applyVPCLink(ctx, vpcID, saved)
+	if err != nil {
+		log.Printf("[NodeAgent] WARNING: VPC %s is on this node, but its link to the other nodes is not: %v", vpcID, err)
+		resp.Success = false
+		resp.Error = migErr(pb.ErrorCode_ERROR_CODE_CONFLICT, fmt.Errorf("the private network is on this node, but its link to the other nodes is not: %w", err))
+		return resp, nil
+	}
+	resp.Vni = int32(vni)
+	return resp, nil
 }
 
 // vmLookupError maps a failed libvirt domain lookup to a gRPC status. Only a

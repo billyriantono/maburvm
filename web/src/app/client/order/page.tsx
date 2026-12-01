@@ -7,6 +7,7 @@ import { toast } from "sonner"
 import { ArrowLeft, Check, Copy, Loader2, HardDrive, Gauge, Database, Layers } from "lucide-react"
 import { usePlans } from "@/lib/hooks/use-plans"
 import { useVPCs } from "@/lib/hooks/use-vpcs"
+import { vpcReachesRegion } from "@/lib/vpc"
 import { useRegions } from "@/lib/hooks/use-regions"
 import { CountryFlag } from "@/components/country-flag"
 import { useTemplates } from "@/lib/hooks/use-templates"
@@ -92,11 +93,11 @@ function OrderVMForm() {
   // component in the temporal dead zone and the page crashed on first render
   // with "Cannot access 'region' before initialization".
   const selectedRegion = (regions ?? []).find((r) => r.slug === region)
-  // A private network lives on one node, so it belongs to exactly one region and
-  // cannot be joined from another; offering one from elsewhere would fail at
-  // submit through no fault of the customer.
+  // A private network takes VMs in its own region and in the regions it
+  // reaches; offering one from elsewhere would fail at submit through no fault
+  // of the customer.
   const regionVPCs = (vpcs ?? []).filter(
-    (v) => !!selectedRegion && v.region_id === selectedRegion.id,
+    (v) => !!selectedRegion && vpcReachesRegion(v, selectedRegion.id),
   )
   const [error, setError] = useState<string>("")
   const [created, setCreated] = useState<CreateVMResult | null>(null)

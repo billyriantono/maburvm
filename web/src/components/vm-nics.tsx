@@ -11,6 +11,7 @@ import { useConfirm } from "@/components/confirm-provider"
 import { useAddVMNIC, useRemoveVMNIC, useSetVMIPv6Addresses, useSetVMNICMAC, useVMIPv6Addresses, useVMNICs } from "@/lib/hooks/use-networks"
 import { useIPPools } from "@/lib/hooks/use-ipam"
 import { useVPCs } from "@/lib/hooks/use-vpcs"
+import { vpcPlaceableOn } from "@/lib/vpc"
 import { macProblem, parseAddressList } from "@/lib/network-input"
 import type { VMNIC } from "@/types"
 
@@ -146,7 +147,8 @@ function AddCardDialog({ vmId, nodeId, isAdmin, taken, onClose }: {
   const poolChoices = (pools ?? []).filter((p) =>
     p.family === "ipv4" && !!p.bridge && !p.delegated_prefix_len && !taken.has(p.bridge) &&
     (!p.node_ids?.length && !p.node_id ? true : p.node_ids?.includes(nodeId) || p.node_id === nodeId))
-  const vpcChoices = (vpcs ?? []).filter((v) => v.node_id === nodeId && !!v.bridge && !taken.has(v.bridge!))
+  // The VM's own node, or one the private network reaches through the overlay.
+  const vpcChoices = (vpcs ?? []).filter((v) => (v.node_id === nodeId || vpcPlaceableOn(v, nodeId ?? "")) && !!v.bridge && !taken.has(v.bridge!))
   const macError = isAdmin && mac.trim() ? macProblem(mac) : ""
 
   const submit = async () => {

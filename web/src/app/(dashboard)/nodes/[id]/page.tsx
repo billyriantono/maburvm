@@ -48,6 +48,7 @@ import { NodeDrain } from "@/components/node-drain"
 import { NodeRecovery } from "@/components/node-recovery"
 import { NodeNATPorts } from "@/components/node-nat-ports"
 import { NodeVLANBridges } from "@/components/node-vlan-bridges"
+import { NodeOverlay } from "@/components/node-overlay"
 import { NodeCPUPool } from "@/components/node-cpu-pool"
 import { bitRate } from "@/lib/utils"
 
@@ -520,6 +521,7 @@ export default function NodeDetailPage() {
           <NodePreflight nodeId={node.id} />
           <NodeNATPorts nodeId={node.id} />
           <NodeVLANBridges nodeId={node.id} />
+          <NodeOverlay nodeId={node.id} nodeName={node.name} />
           <NodeCPUPool nodeId={node.id} />
           <NodeAgentSettings nodeId={node.id} online={node.status === "active" || node.status === "maintenance"} />
           <NodeDrain nodeId={node.id} nodeName={node.name} />

@@ -219,8 +219,12 @@ type MetricsCollector struct {
 	// their node did not list in the last check; a second miss clears them.
 	pendingAbsent map[string]bool
 
-	// cephPolls holds the nodes whose Ceph check is still running.
-	cephPolls sync.Map
+	// cephPolls and overlayPolls hold the nodes whose Ceph or overlay check
+	// is still running.
+	cephPolls    sync.Map
+	overlayPolls sync.Map
+	// vpcSpanSync holds the private network pass while it runs.
+	vpcSpanSync sync.Map
 }
 
 // repairTrack is what the collector remembers of one node's repair count.
@@ -656,6 +660,15 @@ func (c *MetricsCollector) collectOnce(ctx context.Context) {
 			onlineIDs = append(onlineIDs, nodes[i].ID)
 		}
 	}
+	// Private networks with VMs on more than one node: every pass, so a VM
+	// that was deleted or moved is followed within a minute. One small query
+	// when there is none. Beside the pass: a node that answers its check but
+	// stalls on a VPC call must not hold up every other node's work.
+	c.beside(ctx, &c.vpcSpanSync, &models.Node{ID: "private-networks"}, "a private network", func(ctx context.Context) {
+		if err := c.managedNets.SyncSpanningVPCs(ctx, online); err != nil {
+			c.logger.Warn("metrics collector: private networks across nodes", "error", err)
+		}
+	})
 	c.eachNode(ctx, onlineIDs, func(ctx context.Context, nodeID string) {
 		// Guest connection rates: the only view that catches a compromised
 		// guest, and the only one that sees guests the panel does not manage.
@@ -668,6 +681,7 @@ func (c *MetricsCollector) collectOnce(ctx context.Context) {
 		// live from the node's real disk, so /storage reflects the node.
 		c.syncStoragePools(ctx, byID[nodeID])
 		c.pollCeph(ctx, byID[nodeID])
+		c.pollOverlay(ctx, byID[nodeID])
 
 		// Reconcile DB VM status against reality, so a VM started, stopped or
 		// crashed out of band is reflected in the panel (otherwise status only
@@ -1233,10 +1247,28 @@ func alertSharedMember(ctx context.Context, alerts *AlertService, node *models.N
 	})
 }
 
-// pollCeph checks the Ceph clusters enabled on a node, beside the node's
-// other work: a cluster that answers slowly holds up nothing else, and a
-// check still running when the next tick comes is not started twice. A fleet
-// without Ceph pays one small query per node.
+// beside runs a node's check next to its other work: a check that answers
+// slowly holds up nothing else, and one still running when the next tick
+// comes is not started twice. running holds the nodes whose check runs.
+func (c *MetricsCollector) beside(ctx context.Context, running *sync.Map, node *models.Node, what string, check func(ctx context.Context)) {
+	if _, busy := running.LoadOrStore(node.ID, true); busy {
+		return
+	}
+	go func() {
+		defer running.Delete(node.ID)
+		defer func() {
+			if p := recover(); p != nil {
+				c.logger.Error("metrics collector: "+what+" check panicked", "node_id", node.ID, "panic", p)
+			}
+		}()
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		check(pctx)
+	}()
+}
+
+// pollCeph checks the Ceph clusters enabled on a node. A fleet without Ceph
+// pays one small query per node.
 func (c *MetricsCollector) pollCeph(ctx context.Context, node *models.Node) {
 	if c.vmService == nil {
 		return
@@ -1245,20 +1277,20 @@ func (c *MetricsCollector) pollCeph(ctx context.Context, node *models.Node) {
 	if !svc.EnabledOn(ctx, node.ID) {
 		return
 	}
-	if _, running := c.cephPolls.LoadOrStore(node.ID, true); running {
+	c.beside(ctx, &c.cephPolls, node, "a Ceph", func(ctx context.Context) { svc.Poll(ctx, node) })
+}
+
+// pollOverlay checks a node's end of the private network overlay, when it is
+// enabled there: its settings and peers, and the alerts of its links.
+func (c *MetricsCollector) pollOverlay(ctx context.Context, node *models.Node) {
+	if c.vmService == nil {
 		return
 	}
-	go func() {
-		defer c.cephPolls.Delete(node.ID)
-		defer func() {
-			if p := recover(); p != nil {
-				c.logger.Error("metrics collector: a Ceph check panicked", "node_id", node.ID, "panic", p)
-			}
-		}()
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-		svc.Poll(pctx, node)
-	}()
+	svc := NewOverlayService(c.db, c.vmService, c.alerts)
+	if !svc.EnabledOn(ctx, node.ID) {
+		return
+	}
+	c.beside(ctx, &c.overlayPolls, node, "an overlay", func(ctx context.Context) { svc.Poll(ctx, node) })
 }
 
 // measureLVMPool applies what the node reported for an LVM pool. A pool the

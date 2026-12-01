@@ -18,6 +18,9 @@ const (
 	AlertKindNetworkDrift = "network_drift"
 	AlertKindVMCrash      = "vm_crash"
 	AlertKindAbuse        = "abuse"
+	// AlertKindOverlay: two nodes of the private network overlay have lost
+	// their encrypted link.
+	AlertKindOverlay = "overlay_link"
 )
 
 const (

@@ -183,6 +183,12 @@ func restoreHostRoutes(svc *NodeAgentService) {
 type savedVPC struct {
 	Subnet  string `json:"subnet"`
 	Gateway string `json:"gateway"`
+	// The link to the other nodes that host the VPC (vpc_link.go); all empty
+	// while the VPC is on this node only.
+	VNI        int               `json:"vni,omitempty"`
+	GatewayMAC string            `json:"gateway_mac,omitempty"`
+	Peers      []string          `json:"peers,omitempty"`
+	RemoteMACs map[string]string `json:"remote_macs,omitempty"`
 }
 
 type savedVPCs struct {
@@ -242,6 +248,9 @@ func restoreVPCs(svc *NodeAgentService) (map[string]bool, bool) {
 			continue
 		}
 		bridges[br] = true
+		if _, err := applyVPCLink(context.Background(), id, v); err != nil {
+			log.Printf("[NetworkRestore] WARNING: VPC %s: its link to the other nodes is not back: %v", id, err)
+		}
 	}
 	if len(bridges) > 0 {
 		log.Printf("[NetworkRestore] %d/%d VPCs in place", len(bridges), len(s.VPCs))

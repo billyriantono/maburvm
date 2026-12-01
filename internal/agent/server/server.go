@@ -415,6 +415,9 @@ func (s *Server) Start() error {
 
 	// Register NodeAgent service with dependencies
 	nodeAgentSvc := NewNodeAgentService(libvirtMgr, networkMgr, healthColl, vncProx)
+	// The private network overlay, when staff enabled it here: back from the
+	// node's own saved settings, before serving and without the panel.
+	restoreOverlay(context.Background(), false)
 	if networkMgr != nil {
 		// After a reboot, VPC bridges must exist before the guests on them can
 		// start, and every VM's rules must be back before those guests do.

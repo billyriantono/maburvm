@@ -13,6 +13,7 @@ func TestConsoleShield(t *testing.T) {
 	// As `iptables -S` prints them, chain declaration included.
 	have := ShieldedPorts([]string{
 		"-N MABURVM-CONSOLE",
+		"-A MABURVM-CONSOLE -i lo -j ACCEPT",
 		"-A MABURVM-CONSOLE ! -i lo -p tcp -m tcp --dport 5900 -j DROP",
 		"-A MABURVM-CONSOLE ! -i lo -p tcp -m tcp --dport 5904 -j DROP",
 	})

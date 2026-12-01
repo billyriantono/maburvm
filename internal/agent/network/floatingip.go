@@ -41,8 +41,21 @@ const (
 	FloatingIPModeFull    = "full"
 )
 
-// ensureFloatingChains creates the floating IP chains and their jumps. Safe to
-// call repeatedly.
+// bridgedNoNATRule ends nat POSTROUTING for a frame that is only being bridged.
+// With br_netfilter on, bridged IPv4 passes through iptables, so a masquerade
+// or SNAT keyed on a source address (a NAT VM's, libvirt's) also rewrote any
+// bridged frame carrying that source. A private network's VM is one: its
+// frames cross the network's bridge to its router, arrived there already
+// carrying the node's address, and the router's own masquerade never matched,
+// so nothing it sent got an answer. Routed traffic (NAT VMs, floating IPs,
+// hairpin) is not bridged and is unaffected.
+func bridgedNoNATRule() []string {
+	return []string{"-m", "physdev", "--physdev-is-bridged", "-m", "comment", "--comment", "maburvm-bridged-no-nat", "-j", "ACCEPT"}
+}
+
+// ensureFloatingChains creates the floating IP chains and their jumps, and
+// keeps bridgedNoNATRule first in POSTROUTING's first chain. Safe to call
+// repeatedly.
 func (nm *NATManager) ensureFloatingChains() error {
 	chains, err := nm.ipt.ListChains(NATTable)
 	if err != nil {
@@ -79,6 +92,14 @@ func (nm *NATManager) ensureFloatingChains() error {
 	// libvirt's own chain (see ensureJumpFirst).
 	if err := ensureJumpFirst(nm.ipt, NATTable, PostroutingChain, FloatingIPPostChain); err != nil {
 		return err
+	}
+	// First in the first chain: a bridged frame leaves POSTROUTING un-NATed.
+	if ok, err := nm.ipt.Exists(NATTable, FloatingIPPostChain, bridgedNoNATRule()...); err != nil {
+		return fmt.Errorf("failed to check bridged exemption: %w", err)
+	} else if !ok {
+		if err := nm.ipt.Insert(NATTable, FloatingIPPostChain, 1, bridgedNoNATRule()...); err != nil {
+			return fmt.Errorf("failed to add bridged exemption: %w", err)
+		}
 	}
 
 	// FORWARD (filter): insert first, ahead of libvirt's REJECT for its managed

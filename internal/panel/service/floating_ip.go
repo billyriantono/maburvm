@@ -144,6 +144,14 @@ func (s *VMService) AttachFloatingIP(ctx context.Context, addressID, vmID, natMo
 	if addr.NodeID != nil && *addr.NodeID != "" && *addr.NodeID != vm.NodeID {
 		return nil, ErrFloatingIPWrongNode
 	}
+	// A floating IP's range is routed to the nodes of its pool only. A VM
+	// elsewhere (one of a private network that spans nodes, say) cannot hold
+	// it: the address would never arrive there.
+	if on, err := poolReachesNode(ctx, s.db, addr.PoolID, vm.NodeID); err != nil {
+		return nil, err
+	} else if !on {
+		return nil, fmt.Errorf("%w: the floating IP's range is not routed to the VM's node", ErrFloatingIPWrongNode)
+	}
 
 	bridge, err := s.floatingPoolBridge(ctx, addr)
 	if err != nil {

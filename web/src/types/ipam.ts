@@ -140,21 +140,39 @@ export interface VPC {
   bridge?: string
   node_id?: string
   user_id?: string
-  /** A VPC lives on one node, so it belongs to exactly ONE region and cannot be
-   *  joined from another. Filled by the API from the node it sits on. */
+  /** The region of the node the VPC was created on. Its VMs may also be in
+   *  the regions of placeable_region_ids. Filled by the API. */
   region_id?: string
   region_name?: string
   region_country?: string
   /** Resolvers the VPC's VMs are given; "" for the built-in ones. */
   nameservers?: string
+  /** Where the VPC is now: its own node first, then every node with a VM of
+   *  it. Customers get no node names. */
+  nodes?: VPCNode[]
+  /** MTU its guests are told once it has had VMs on more than one node. */
+  mtu?: number
+  /** Nodes a new VM of it may be put on. */
+  placeable_nodes?: VPCNode[]
+  /** Regions a new VM of it may be ordered in. */
+  placeable_region_ids?: string[]
   created_at: string
+}
+
+export interface VPCNode {
+  node_id?: string
+  name?: string
+  region?: string
+  /** The node the VPC was created on. */
+  home: boolean
+  vms: number
 }
 
 export interface CreateVPCRequest {
   name: string
   subnet: string
   gateway?: string
-  /** Which location the network lives in; it cannot span regions. */
+  /** The location the network is created in. */
   region?: string
   nameservers?: string
 }
@@ -219,4 +237,42 @@ export interface NodeVLANBridges {
   /** True while the agent's own environment decides. */
   use_environment: boolean
   bridges: VLANBridge[]
+}
+
+/** A node the private network overlay is enabled on. */
+export interface OverlayNode {
+  node_id: string
+  node_name: string
+  listen_port: number
+  /** Address and port the other nodes reach it at. */
+  endpoint: string
+  /** Set when the endpoint is not the node's own address. */
+  endpoint_override: string
+  address: string
+  public_key: string
+  status: 'ok' | 'pending' | 'needs_update' | 'problem'
+  status_note: string
+  reported_at: string | null
+  configured_at: string
+}
+
+/** The encrypted link between two enabled nodes. */
+export interface OverlayPair {
+  a: string
+  b: string
+  a_name: string
+  b_name: string
+  state: 'up' | 'starting' | 'down' | 'unknown'
+  last_handshake: string | null
+  rx_bytes: number
+  tx_bytes: number
+}
+
+export interface Overlay {
+  range: string
+  default_range: string
+  default_port: number
+  interface: string
+  nodes: OverlayNode[]
+  pairs: OverlayPair[]
 }

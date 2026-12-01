@@ -19,6 +19,7 @@ import { useCreateVPC, useDeleteVPC, useUpdateVPC, useVPCs } from "@/lib/hooks/u
 import { useRegions } from "@/lib/hooks/use-regions"
 import { CountryFlag } from "@/components/country-flag"
 import type { VPC } from "@/types"
+import { vpcNodeLabel, vpcSpans } from "@/lib/vpc"
 import { useConfirm } from "@/components/confirm-provider"
 
 // Customers define their own private networks and choose their own address
@@ -119,10 +120,20 @@ function ClientVPCsPageBody() {
               <div className="col-span-3 font-mono text-sm">
                 {vpc.subnet}
                 {vpc.nameservers && <span className="block text-xs text-muted-foreground">DNS {vpc.nameservers.split(",").join(", ")}</span>}
+                {!!vpc.mtu && <span className="block text-xs text-muted-foreground">MTU {vpc.mtu}</span>}
               </div>
-              <div className="col-span-3 text-sm text-muted-foreground flex items-center gap-2">
-                <CountryFlag country={vpc.region_country} />
-                {vpc.region_name ?? "—"}
+              <div className="col-span-3 text-sm text-muted-foreground">
+                <span className="flex items-center gap-2">
+                  <CountryFlag country={vpc.region_country} />
+                  {vpc.region_name ?? "—"}
+                </span>
+                {(vpcSpans(vpc) || (vpc.nodes ?? []).some((n) => !!n.name)) && (
+                  <ul className="mt-1 space-y-0.5 text-xs">
+                    {(vpc.nodes ?? []).map((n, i) => (
+                      <li key={n.node_id ?? i}>{vpcNodeLabel(n)}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
               <div className="col-span-2 flex justify-end gap-1">
                 <Button type="button" variant="ghost" size="sm" onClick={() => { setEditing(vpc); setEditNS((vpc.nameservers ?? "").split(",").filter(Boolean).join(", ")) }}>
@@ -148,6 +159,14 @@ function ClientVPCsPageBody() {
             </div>
           ))}
         </div>
+      )}
+
+      {(vpcs ?? []).some((v) => !!v.mtu) && (
+        <p className="text-sm text-muted-foreground">
+          A network that has VMs in more than one location carries packets of up to its MTU between them.
+          VMs created or reinstalled since then are set up for it. A VM made earlier keeps working at 1500,
+          more slowly for large transfers to another location, until you set its network card to the MTU shown.
+        </p>
       )}
 
       <Dialog open={open} onOpenChange={setOpen}>
@@ -187,8 +206,8 @@ function ClientVPCsPageBody() {
                 ))}
               </div>
               <p className="text-xs text-muted-foreground">
-                A private network lives in one location. Only VMs ordered in that same location can
-                join it.
+                A private network is created in one location. VMs ordered there can join it, and so
+                can VMs in another location when the two are linked.
               </p>
             </div>
             <div className="space-y-2">

@@ -1532,7 +1532,7 @@ webhook. The JSON format posts this body to any receiver:
 
 `status` is `firing`, `resolved` or `event` (a failure that has no "resolved").
 `kind` is one of `node_offline`, `node_silent`, `storage_pool`, `firewall_off`,
-`backup_failed`, `job_failed`, `network_drift`. `severity` is `critical` or `warning`. `key` is
+`backup_failed`, `job_failed`, `network_drift`, `overlay_link`. `severity` is `critical` or `warning`. `key` is
 the same for the firing and the resolved message of one alert. A test alert
 has `"test": true`. Fields may be added; none of these are renamed or removed.
 

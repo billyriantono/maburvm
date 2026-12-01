@@ -125,6 +125,9 @@ func (s *IPAMService) CreatePool(ctx context.Context, req *CreateIPPoolRequest) 
 	if err := validateOptionalIPAMFields(family, req.CIDR, req.Gateway, req.RangeStart, req.RangeEnd); err != nil {
 		return nil, err
 	}
+	if err := CheckOverlayRangeFree(ctx, s.db, req.CIDR); err != nil {
+		return nil, err
+	}
 	if req.DelegatedPrefixLen != nil {
 		if err := validateDelegatedPrefixLen(family, req.CIDR, *req.DelegatedPrefixLen); err != nil {
 			return nil, err
@@ -659,8 +662,14 @@ func (s *IPAMService) AssignImportedAddressInTx(ctx context.Context, tx *gorm.DB
 	if err != nil {
 		return err
 	}
+	// An imported VM's private address is never a customer's private network
+	// address, even where the subnets are the same.
+	private, err := vpcBridges(ctx, tx)
+	if err != nil {
+		return err
+	}
 	for _, pool := range pools {
-		if pool.Family != family || !ipInPool(parsed, &pool) {
+		if pool.Family != family || !ipInPool(parsed, &pool) || private[pool.Bridge] {
 			continue
 		}
 		address, err := txRepo.FindAddressForUpdate(ctx, pool.ID, ip)

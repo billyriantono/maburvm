@@ -137,6 +137,13 @@ func syncConsoleShield(ipt *iptables.IPTables, ports []int) error {
 			return err
 		}
 	}
+	if ok, err := ipt.Exists(table, netrules.ConsoleChain, netrules.ConsoleLoopbackRule...); err != nil {
+		return err
+	} else if !ok {
+		if err := ipt.Insert(table, netrules.ConsoleChain, 1, netrules.ConsoleLoopbackRule...); err != nil {
+			return err
+		}
+	}
 	rules, err := ipt.List(table, netrules.ConsoleChain)
 	if err != nil {
 		return err

@@ -261,7 +261,7 @@ func (s *NetworkService) AddNIC(ctx context.Context, vmID, poolID, mac string) (
 	if err := s.db.WithContext(ctx).First(&pool, "id = ?", poolID).Error; err != nil {
 		return nil, "", ErrIPPoolNotFound
 	}
-	if pool.Family != models.IPFamilyIPv4 || pool.Bridge == "" || pool.IsDelegated() || !s.poolOnNode(ctx, &pool, vm.NodeID) {
+	if pool.Family != models.IPFamilyIPv4 || pool.Bridge == "" || pool.IsDelegated() {
 		return nil, "", ErrNICPoolInvalid
 	}
 	// A customer's private network takes only that customer's VMs.
@@ -269,6 +269,16 @@ func (s *NetworkService) AddNIC(ctx context.Context, vmID, poolID, mac string) (
 	if err := s.db.WithContext(ctx).Where("bridge = ? AND type = ?", pool.Bridge, NetworkTypeVPC).Take(&vpc).Error; err == nil &&
 		vpc.UserID != nil && *vpc.UserID != vm.UserID {
 		return nil, "", ErrVPCNotFound
+	}
+	// A private network that reaches the VM's node through the overlay is
+	// built there first; one that does not is refused with the reason.
+	mn := NewManagedNetworkService(s.db)
+	joinedVPC, err := mn.JoinPoolNode(ctx, pool.Bridge, vm.NodeID)
+	if err != nil {
+		return nil, "", err
+	}
+	if !s.poolOnNode(ctx, &pool, vm.NodeID) {
+		return nil, "", ErrNICPoolInvalid
 	}
 	nics, err := s.recordedNICs(ctx, vm.ID)
 	if err != nil {
@@ -364,6 +374,11 @@ func (s *NetworkService) AddNIC(ctx context.Context, vmID, poolID, mac string) (
 	note := resp.GetNote()
 	if qerr := s.pushAddresses(ctx, vm); qerr != nil {
 		note = strings.TrimSpace(note + " The card was added, but its address could not be sent to the node yet: " + qerr.Error())
+	}
+	if joinedVPC != "" {
+		if serr := mn.SyncVPCFor(ctx, joinedVPC, vm.NodeID); serr != nil {
+			note = strings.TrimSpace(note + " The card was added, but its private network is not linked to its other nodes yet (the next check tries again): " + serr.Error())
+		}
 	}
 	view := &VMNICView{VMNIC: *nic, Addresses: []string{hostOnlyIP(addr.Address)}, Network: s.bridgeName(ctx, pool.Bridge)}
 	return view, note, nil
@@ -491,15 +506,15 @@ func privatePool(p *models.IPPool) bool {
 }
 
 // AddVPCNIC is AddNIC for a customer's own VPC: the card goes on the VPC's
-// bridge with an address from its pool. The VPC must be the owner's and on
-// the VM's node.
+// bridge with an address from its pool. The VPC must be the owner's, and on
+// the VM's node or able to reach it through the overlay (AddNIC checks).
 func (s *NetworkService) AddVPCNIC(ctx context.Context, vm *models.VM, ownerID, vpcID string) (*VMNICView, string, error) {
 	var mn models.ManagedNetwork
 	if err := s.db.WithContext(ctx).Where("id = ? AND user_id = ? AND type = ?", vpcID, ownerID, NetworkTypeVPC).First(&mn).Error; err != nil {
 		return nil, "", ErrVPCNotFound
 	}
-	if mn.NodeID == nil || *mn.NodeID != vm.NodeID || mn.Bridge == "" {
-		return nil, "", fmt.Errorf("that private network is in another location; a VM joins only one on its own node")
+	if mn.NodeID == nil || mn.Bridge == "" {
+		return nil, "", fmt.Errorf("that private network is not set up on a node yet")
 	}
 	var pool models.IPPool
 	if err := s.db.WithContext(ctx).Where("bridge = ?", mn.Bridge).First(&pool).Error; err != nil {

@@ -43,6 +43,14 @@ func TestVMNetworkFacts(t *testing.T) {
 	require.Equal(t, 24, prefix)
 	require.EqualValues(t, 2, vmCardCount(ctx, db, "vm-1"))
 
+	// The pool of a private network that spans nodes tells its guests an
+	// MTU; a schema without that column (above) still gave everything else.
+	require.NoError(t, db.Exec(`ALTER TABLE ip_pools ADD COLUMN mtu INTEGER NOT NULL DEFAULT 0`).Error)
+	require.NoError(t, db.Exec(`UPDATE ip_pools SET mtu = 1370 WHERE id = 'pv'`).Error)
+	facts = vmAddressFacts(ctx, db, "vm-1")
+	require.Equal(t, 1370, facts["10.0.0.5"].MTU)
+	require.Zero(t, facts["192.0.2.10"].MTU)
+
 	// A schema without the new columns has nothing to give, and no error.
 	require.NoError(t, db.Exec(`DROP TABLE ip_pools`).Error)
 	require.Empty(t, vmAddressFacts(ctx, db, "vm-1"))

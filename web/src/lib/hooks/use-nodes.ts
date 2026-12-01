@@ -14,6 +14,7 @@ import type {
   NodePreflight,
   NodeInstallCommand,
   NodeVLANBridges,
+  Overlay,
 } from '@/types'
 
 export function useNodes(enabled = true) {
@@ -256,5 +257,39 @@ export function useSetNodeVLANBridges(nodeId: string) {
   return useMutation<NodeVLANBridges, Error, NodeVLANBridges>({
     mutationFn: async (body) => (await api.put<NodeVLANBridges>(`/api/v1/nodes/${nodeId}/vlan-bridges`, body)).data.data,
     onSuccess: (data) => queryClient.setQueryData(vlanKey(nodeId), data),
+  })
+}
+
+// The private network overlay: the WireGuard mesh between the nodes staff
+// enable it on. Every change answers with the whole mesh.
+const overlayKey = ['nodes', 'overlay']
+// These calls wait on nodes; 180 s is the web proxy's own limit.
+const askNodes = { timeout: 180_000 }
+
+export function useOverlay() {
+  return useQuery<Overlay>({
+    queryKey: overlayKey,
+    queryFn: async () => (await api.get<Overlay>('/api/v1/overlay')).data.data,
+    refetchInterval: 60_000,
+  })
+}
+
+export type OverlayChange =
+  | { op: 'enable'; nodeId: string; listen_port: number; endpoint: string }
+  | { op: 'disable'; nodeId: string; force?: boolean }
+  | { op: 'range'; range: string }
+  | { op: 'check' }
+
+export function useChangeOverlay() {
+  const queryClient = useQueryClient()
+  return useMutation<Overlay, Error, OverlayChange>({
+    mutationFn: async (c) => {
+      const base = '/api/v1/overlay'
+      if (c.op === 'enable') return (await api.put<Overlay>(`${base}/nodes/${c.nodeId}`, { listen_port: c.listen_port, endpoint: c.endpoint }, askNodes)).data.data
+      if (c.op === 'disable') return (await api.delete<Overlay>(`${base}/nodes/${c.nodeId}${c.force ? '?force=true' : ''}`, askNodes)).data.data
+      if (c.op === 'range') return (await api.put<Overlay>(`${base}/settings`, { range: c.range })).data.data
+      return (await api.post<Overlay>(`${base}/check`, undefined, askNodes)).data.data
+    },
+    onSuccess: (data) => queryClient.setQueryData(overlayKey, data),
   })
 }

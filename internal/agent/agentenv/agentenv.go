@@ -25,6 +25,8 @@ var settings = []setting{
 	{name: "MABURVM_BRIDGE_NETFILTER"},
 	{name: "MABURVM_VLAN_BRIDGES"},
 	{name: "MABURVM_NAT_ADDRESS"},
+	{name: "MABURVM_OVERLAY_MTU", def: "1420"},
+	{name: "MABURVM_VXLAN_PORT", def: "4789"},
 	{name: "MABURVM_MANAGED_DIR_ROOTS"},
 	{name: "MABURVM_MANAGED_LVM_VGS"},
 	{name: "MABURVM_MANAGED_ZFS_DATASETS"},

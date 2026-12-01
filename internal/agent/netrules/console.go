@@ -16,6 +16,11 @@ func ConsoleShieldRule(port int) []string {
 	return []string{"!", "-i", "lo", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP"}
 }
 
+// ConsoleLoopbackRule heads the chain. The agent reaches every console over
+// loopback, and a hand-made "console ports: panel only, drop the rest" rule
+// further down INPUT would otherwise cut that path too.
+var ConsoleLoopbackRule = []string{"-i", "lo", "-j", "ACCEPT"}
+
 var shieldPortRE = regexp.MustCompile(`--dport (\d+)`)
 
 // ShieldedPorts reads the ports out of the chain's rules as iptables lists them.

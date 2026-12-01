@@ -28,10 +28,11 @@ var (
 	ErrVPCQuotaExceeded = errors.New("VPC limit reached for this account")
 	// ErrVPCInUse blocks deleting a VPC that still has VMs in it.
 	ErrVPCInUse = errors.New("VPC still has VMs in it")
-	// ErrVPCWrongRegion is returned when a VM's chosen region and its chosen
-	// private network are in different places. A VPC lives on one node, so it
-	// belongs to exactly one region and cannot be joined from another.
-	ErrVPCWrongRegion = errors.New("that private network is in a different region; pick a network in the region you selected")
+	// ErrVPCWrongRegion is returned when a VM's chosen region has no node the
+	// chosen private network can have VMs on: the network was created in
+	// another region, and reaches only nodes joined to its own by the
+	// private network overlay.
+	ErrVPCWrongRegion = errors.New("that private network does not reach the region you selected; pick a network in that region")
 )
 
 // CreateVPCRequest is a tenant's own description of a private network.
@@ -206,6 +207,7 @@ func (s *VPCService) Create(ctx context.Context, userID string, req *CreateVPCRe
 	// without a second request — the UI shows it straight after creating.
 	one := []models.ManagedNetwork{*created}
 	s.fillRegions(ctx, one)
+	s.fillNodes(ctx, one, userID != "")
 	one[0].Nameservers = nameservers
 	return &one[0], nil
 }
@@ -262,6 +264,7 @@ func (s *VPCService) List(ctx context.Context, userID string) ([]models.ManagedN
 	}
 	s.fillRegions(ctx, out)
 	s.fillNameservers(ctx, out)
+	s.fillNodes(ctx, out, userID != "")
 	return out, nil
 }
 
@@ -295,6 +298,7 @@ func (s *VPCService) Get(ctx context.Context, userID, id string) (*models.Manage
 	one := []models.ManagedNetwork{vpc}
 	s.fillRegions(ctx, one)
 	s.fillNameservers(ctx, one)
+	s.fillNodes(ctx, one, userID != "")
 	return &one[0], nil
 }
 
@@ -322,6 +326,10 @@ func (s *VPCService) Delete(ctx context.Context, userID, id string) error {
 			}
 		}
 	}
+	// Off every other node it was built on (the last VM there may have left
+	// only moments ago), then off its own. A node that does not answer keeps
+	// its record, and the collector takes the VPC off it once it does.
+	s.mn.removeFromBuiltNodes(ctx, id, nil)
 	return s.mn.Delete(ctx, id)
 }
 

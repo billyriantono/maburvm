@@ -36,7 +36,7 @@ const (
 var AlertKinds = []string{
 	models.AlertKindNodeOffline, models.AlertKindStoragePool, models.AlertKindBackupFailed,
 	models.AlertKindJobFailed, models.AlertKindFirewallOff, models.AlertKindNetworkDrift, models.AlertKindVMCrash,
-	models.AlertKindAbuse,
+	models.AlertKindAbuse, models.AlertKindOverlay,
 }
 
 // ErrAlertSettings is a save or a test refused for what was entered.

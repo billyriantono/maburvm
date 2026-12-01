@@ -32,6 +32,9 @@ type addressFacts struct {
 	// Bridge and Prefix are the pool's bridge and prefix length.
 	Bridge string
 	Prefix int
+	// MTU is what the guest is told to use on the address's card; 0 is the
+	// usual 1500. A private network that spans nodes sets it on its pool.
+	MTU int
 }
 
 // vmAddressFacts reads addressFacts for each of a VM's IPAM addresses. A
@@ -63,6 +66,22 @@ func vmAddressFacts(ctx context.Context, db *gorm.DB, vmID string) map[string]ad
 			f.DHCP = r.DHCP
 		}
 		out[hostIP(r.Address)] = f
+	}
+	// Read by itself: a database without the column still gets the rest.
+	var mtus []struct {
+		Address string
+		MTU     int `gorm:"column:mtu"`
+	}
+	if db.WithContext(ctx).Session(&gorm.Session{Logger: gormlogger.Discard}).Table("ip_addresses a").
+		Select("a.address, p.mtu").
+		Joins("JOIN ip_pools p ON CAST(p.id AS TEXT) = CAST(a.pool_id AS TEXT) AND p.deleted_at IS NULL").
+		Where("CAST(a.vm_id AS TEXT) = ? AND a.deleted_at IS NULL AND p.mtu > 0", vmID).Scan(&mtus).Error == nil {
+		for _, m := range mtus {
+			if f, ok := out[hostIP(m.Address)]; ok {
+				f.MTU = m.MTU
+				out[hostIP(m.Address)] = f
+			}
+		}
 	}
 	return out
 }

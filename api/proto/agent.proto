@@ -281,6 +281,17 @@ service NodeAgent {
   rpc SetCephCluster(SetCephClusterRequest) returns (SetCephClusterResponse);
   rpc CephStatus(CephStatusRequest) returns (CephStatusResponse);
 
+  // Private network overlay: an encrypted WireGuard mesh between the nodes
+  // staff enable it on. SetOverlay creates or updates this node's interface
+  // (mvw0), its peers, a /32 route per peer and the firewall rules that go
+  // with them; with enabled false it removes all of that and the key. The
+  // private key is generated on the node and never leaves it.
+  // GetOverlayStatus reads what is in place and each peer's last handshake.
+  // Neither touches another interface, address or route. An agent without
+  // them answers Unimplemented.
+  rpc SetOverlay(SetOverlayRequest) returns (SetOverlayResponse);
+  rpc GetOverlayStatus(GetOverlayStatusRequest) returns (GetOverlayStatusResponse);
+
   // SetFencedVMs replaces the list of VMs that were recovered onto another
   // node while this one was down ("vm_recovery" feature). The agent never
   // starts one and turns its autostart off; it does not stop one that runs.
@@ -1281,6 +1292,11 @@ message NetworkInterface {
   // ipv6_extra are further addresses inside ipv6_prefix the guest holds,
   // without a prefix length ("ipv6_extra" feature).
   repeated string ipv6_extra = 17;
+
+  // mtu, when not 0, is the MTU the guest is told to use on this interface:
+  // DHCP option 26 and the first-boot network config. Set for a private
+  // network that spans nodes, whose frames travel inside a tunnel.
+  int32 mtu = 18;
 }
 
 // NetworkInterfaceType enumerates network interface types.
@@ -2435,6 +2451,19 @@ message VPCRequest {
   string subnet = 2;   // customer-chosen CIDR, e.g. "10.0.0.0/24" (may overlap another tenant's)
   string gateway = 3;  // gateway address inside subnet, held by the router namespace
   bool create = 4;     // true = create/repair, false = remove
+
+  // The fields below are set once the VPC has VMs on more than one node.
+  // vni is its VXLAN network id, the same on every node. 0 with no peers
+  // means the VPC is on this node only, and any link here is removed.
+  int32 vni = 5;
+  // gateway_mac is the MAC the gateway answers with on every node, so a VM
+  // that moves keeps a gateway it already knows.
+  string gateway_mac = 6;
+  // peers are the overlay addresses of the other nodes that host its VMs.
+  repeated string peers = 7;
+  // remote_macs maps the MAC of each VM on another node to that node's
+  // overlay address.
+  map<string, string> remote_macs = 8;
 }
 
 // VPCResponse reports the result and the bridge guests must attach to.
@@ -2443,6 +2472,9 @@ message VPCResponse {
   string bridge = 2;        // host bridge for guest NICs (carries NO IP)
   string router_netns = 3;  // namespace holding the gateway, for diagnostics
   ErrorResponse error = 4;
+  // vni is the network id of the link to other nodes now in place here; 0
+  // when there is none. An agent too old to build one never sets it.
+  int32 vni = 5;
 }
 
 // ============================================================================
@@ -3180,4 +3212,70 @@ message RemoveFencedVMResponse {
   ErrorResponse error = 2;
   repeated string removed = 3;
   repeated string kept = 4;
+}
+
+// ============================================================================
+// Private network overlay (WireGuard mesh between nodes)
+// ============================================================================
+
+// OverlayPeer is another node of the mesh.
+message OverlayPeer {
+  // node_id names the peer in logs and answers; the agent does not act on it.
+  string node_id = 1;
+  // public_key is the peer's WireGuard public key (base64).
+  string public_key = 2;
+  // endpoint is where the peer listens: an IPv4 address and UDP port.
+  string endpoint = 3;
+  // address is the peer's overlay address. It is the peer's only allowed
+  // address and gets a /32 route over the interface.
+  string address = 4;
+  // In status answers only: the last handshake (unix seconds, 0 for never)
+  // and the bytes received from and sent to the peer.
+  int64 latest_handshake = 5;
+  int64 rx_bytes = 6;
+  int64 tx_bytes = 7;
+  // handshake_age_seconds is how long ago that handshake was by the node's
+  // own clock, so a clock that is off does not make a link look down; -1 for
+  // never.
+  int64 handshake_age_seconds = 8;
+}
+
+message SetOverlayRequest {
+  // enabled false removes the interface, the firewall rules and the key.
+  bool enabled = 1;
+  int32 listen_port = 2;
+  // address is this node's overlay address, inside range. The node refuses a
+  // range that overlaps one of its own addresses or routes.
+  string address = 3;
+  string range = 4;
+  // peers is the whole list; a peer left out is removed.
+  repeated OverlayPeer peers = 5;
+  // keepalive_seconds between keepalives to each peer; 0 uses 25.
+  int32 keepalive_seconds = 6;
+}
+
+message SetOverlayResponse {
+  bool success = 1;
+  ErrorResponse error = 2;
+  // public_key is this node's WireGuard public key.
+  string public_key = 3;
+}
+
+message GetOverlayStatusRequest {}
+
+// GetOverlayStatusResponse is the overlay as configured on this node (from
+// the agent's saved state) with what the interface says of each peer.
+message GetOverlayStatusResponse {
+  bool success = 1;
+  ErrorResponse error = 2;
+  bool enabled = 3;
+  string public_key = 4;
+  int32 listen_port = 5;
+  string address = 6;
+  string range = 7;
+  repeated OverlayPeer peers = 8;
+  // interface_up is false when the interface is missing or down.
+  bool interface_up = 9;
+  // problem is something wrong on this node, such as a missing tool.
+  string problem = 10;
 }

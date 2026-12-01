@@ -231,6 +231,10 @@ services:
       BANDWIDTH_ENFORCE: ${BANDWIDTH_ENFORCE:-false}
       # Rescue ISO used until one is saved under System settings, Rescue.
       RESCUE_ISO_URL: ${RESCUE_ISO_URL:-}
+      # MTU the guests of a private network that spans nodes are told (1370
+      # when empty). Set it only where MABURVM_OVERLAY_MTU was lowered on a
+      # node: the lowest of those values less 50.
+      MABURVM_VPC_MTU: ${MABURVM_VPC_MTU:-}
       # Each migration's own time limit at boot (Go duration).
       MIGRATION_TIMEOUT: ${MIGRATION_TIMEOUT:-30m}
       # When set (e.g. 6h), pending migrations wait for a database backup

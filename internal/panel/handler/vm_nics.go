@@ -42,7 +42,7 @@ func nicError(c echo.Context, err error) error {
 		return c.JSON(http.StatusBadRequest, map[string]interface{}{"error": "Bad Request", "message": err.Error()})
 	case errors.Is(err, service.ErrMACInUse), errors.Is(err, service.ErrNICLimit), errors.Is(err, service.ErrNICSameBridge),
 		errors.Is(err, service.ErrNICNeedsStopped), errors.Is(err, service.ErrNICsUnsupported), errors.Is(err, service.ErrIPv6ExtraUnsupported),
-		errors.Is(err, service.ErrVMMigrating), errors.Is(err, service.ErrNoAvailableIPAddress):
+		errors.Is(err, service.ErrVMMigrating), errors.Is(err, service.ErrNoAvailableIPAddress), errors.Is(err, service.ErrVPCNode):
 		return c.JSON(http.StatusConflict, map[string]interface{}{"error": "Conflict", "message": err.Error()})
 	}
 	return c.JSON(http.StatusBadGateway, map[string]interface{}{"error": "Bad Gateway", "message": err.Error()})

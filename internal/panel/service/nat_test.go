@@ -104,6 +104,37 @@ func TestAllocateNATPortBlockAvoidsWhatIsTaken(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNATPortsExhausted, "a node with no range offers no NAT ports")
 }
 
+// The private network overlay listens on its own UDP port on a node where it
+// is enabled: no forward takes that port there, no NAT block is given or
+// moved over it, and a VM forwarding it does not move there. Other nodes keep
+// the port.
+func TestOverlayPortIsKeptFromForwards(t *testing.T) {
+	svc, db := newPortForwardTestService(t)
+	seedPortForwardVMs(t, db)
+	natTestNodes(t, db)
+	ctx := context.Background()
+	require.NoError(t, db.Exec(`CREATE TABLE overlay_nodes (node_id TEXT PRIMARY KEY, listen_port INTEGER NOT NULL DEFAULT 51820)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO overlay_nodes (node_id, listen_port) VALUES (?, 20005)`, pfNode1).Error)
+	require.NoError(t, db.Exec(`UPDATE nodes SET nat_port_start = 20000, nat_port_end = 20049`).Error)
+
+	_, err := svc.AddPortForward(ctx, pfVMB, pfNetB, &AddPortForwardRequest{ExternalPort: 20005, InternalPort: 51820, Protocol: "udp"})
+	require.ErrorIs(t, err, ErrPortAlreadyInUse)
+	_, err = svc.AddPortForward(ctx, pfVMC, pfNetC, &AddPortForwardRequest{ExternalPort: 20005, InternalPort: 51820, Protocol: "udp"})
+	require.NoError(t, err, "node 2 has no overlay")
+	blocked, err := forwardsBlockedOn(ctx, db, pfVMC, pfNode1)
+	require.NoError(t, err)
+	require.Len(t, blocked, 1, "that forward cannot move to node 1")
+
+	require.NoError(t, db.Create(&models.NATPortBlock{VMID: pfVMB, NodeID: pfNode2, StartPort: 20000, PortCount: 10}).Error)
+	mv, err := planNATMove(ctx, db, pfVMB, pfNode1)
+	require.NoError(t, err)
+	assert.Equal(t, 20006, mv.Start, "the same ports would cover the overlay's")
+
+	a, err := allocateNATPortBlockTx(ctx, db, pfNode1, pfVMA, 10)
+	require.NoError(t, err)
+	assert.Equal(t, 20006, a.StartPort, "past the overlay's port")
+}
+
 // A NAT VM forwards ports of its own block only; nobody else on the node may
 // take a port inside it; another node's ports are its own.
 func TestPortForwardsKeepToNATBlocks(t *testing.T) {

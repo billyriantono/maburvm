@@ -138,7 +138,8 @@ func apiRoutes() []*apiRoute {
 				out(msgData(handler.CreateVMResponse{})).
 				note("Creation runs as a job; follow it with `GET /api/v1/vms/{id}/operation`. Customers are held to their quota, plan and the self-service switches. "+
 					"`account_id` orders into a team account the caller operates in (its quota counts), `project_id` puts the VM in one of that account's projects, "+
-					"`ipv6` adds a routed IPv6 prefix where the location has one (409 where it has not), and `recipe_inputs` fill the recipe's `{{key}}` placeholders."),
+					"`ipv6` adds a routed IPv6 prefix where the location has one (409 where it has not), and `recipe_inputs` fill the recipe's `{{key}}` placeholders. "+
+					"`vpc_id` puts the VM in a private network: on the network's own node unless `node_id` (staff) or a `region` it reaches says otherwise; a node it cannot reach is refused with 409 and the reason."),
 			get("/api/v1/vms/:id", "Get a VM").can("vm:read").cust().q("include_status").out(msgData(handler.VMDetailResponse{})),
 			put("/api/v1/vms/:id", "Change a VM (resize, rename, plan)").can("vm:read vm:update|billing:update").cust().
 				in(handler.UpdateVMRequest{}).out(msgData(tAny)),
@@ -255,7 +256,7 @@ func apiRoutes() []*apiRoute {
 				note("Read from the node and kept the first time for a VM created before cards were recorded."),
 			post("/api/v1/vms/:id/nics", "Add a network card").can("vm:update").cust().in(handler.AddNICRequest{}).
 				code(http.StatusCreated).out(obj("success", tTrue, "message", tStr, "data", service.VMNICView{})).
-				note("On another bridge than the VM's other cards, with one address from that pool. Staff give `pool_id` (and may choose `mac_address`); customers give `vpc_id`, one of their own private networks on the VM's node. Added live where the VM's machine allows, otherwise at its next start; `message` says which."),
+				note("On another bridge than the VM's other cards, with one address from that pool. Staff give `pool_id` (and may choose `mac_address`); customers give `vpc_id`, one of their own private networks that is on the VM's node or reaches it (409 with the reason otherwise). Added live where the VM's machine allows, otherwise at its next start; `message` says which."),
 			del("/api/v1/vms/:id/nics/:nic_id", "Remove a network card").can("vm:update").cust().out(obj("success", tTrue, "message", tStr)).
 				note("Not the first card. Its addresses go back to their pool. Customers remove only cards on their own private networks."),
 			put("/api/v1/vms/:id/nics/:nic_id/mac", "Change a card's MAC address").can("vm:update").in(handler.SetNICMACRequest{}).out(ok(models.VMNIC{})).
@@ -367,12 +368,14 @@ func apiRoutes() []*apiRoute {
 			post("/api/v1/floating-ips/order", "Order a floating IP").can("floating_ip:create").cust().q("account_id").in(obj("region", tStr)).
 				code(http.StatusCreated).out(ok(models.IPAddress{})).
 				note("`floating_ip:create` is not in the custom role catalog: staff need the Administrator role."),
-			post("/api/v1/floating-ips/:id/attach", "Point a floating IP at a VM").can("floating_ip:update").cust().q("account_id").in(obj("vm_id", tStr)).out(ok(models.IPAddress{})),
+			post("/api/v1/floating-ips/:id/attach", "Point a floating IP at a VM").can("floating_ip:update").cust().q("account_id").in(obj("vm_id", tStr)).out(ok(models.IPAddress{})).
+				note("409 when the address is on another node than the VM, or its range is not routed to the VM's node: a floating IP stays on the nodes of its pool."),
 			post("/api/v1/floating-ips/:id/detach", "Detach a floating IP").can("floating_ip:update").cust().q("account_id").out(ok(models.IPAddress{})),
 			del("/api/v1/floating-ips/:id", "Release a floating IP").can("floating_ip:delete").cust().q("account_id").code(http.StatusNoContent),
 			get("/api/v1/floating-ips/billing", "Floating IP counts for billing").can("floating_ip:read").cust().q("user_id", "account_id").
 				out(ok(obj("user_id", tStr, "total", tInt, "free", tInt, "billable", tInt))),
-			get("/api/v1/vpcs", "List VPCs").can("vpc:read").cust().q("account_id").out(okList(models.ManagedNetwork{})),
+			get("/api/v1/vpcs", "List VPCs").can("vpc:read").cust().q("account_id").out(okList(models.ManagedNetwork{})).
+				note("`nodes` is where each is now (its own node first, then every node with a VM of it), `placeable_nodes` and `placeable_region_ids` where a new VM of it may go: its own node, and the nodes the private network overlay links to it. `mtu` is what its guests are told once it has had VMs on more than one node. Customers get no node names."),
 			post("/api/v1/vpcs", "Create a VPC").can("vpc:create").cust().q("account_id").in(service.CreateVPCRequest{}).code(http.StatusCreated).out(ok(models.ManagedNetwork{})),
 			get("/api/v1/vpcs/:id", "Get a VPC").can("vpc:read").cust().q("account_id").out(ok(models.ManagedNetwork{})),
 			put("/api/v1/vpcs/:id", "Change a VPC's nameservers").can("vpc:update").cust().q("account_id").in(obj("nameservers", tStr)).out(ok(models.ManagedNetwork{})).
@@ -544,6 +547,16 @@ func apiRoutes() []*apiRoute {
 				note("Removes the conf, keyring and libvirt secret from the node. Refused while a VM on that node has a disk on the cluster."),
 			post("/api/v1/storage/ceph-clusters/:id/check", "Check a Ceph cluster on its nodes now").can("storage:update").out(ok(obj())).
 				note("Sends the cluster's settings to each node again (restoring a lost keyring or libvirt secret) and reads health, capacity and each RBD pool there. `data` maps each node's id to what is wrong with it; an empty string passes."),
+			get("/api/v1/overlay", "The private network overlay").can("node:read").out(ok(service.OverlayView{})).
+				note("An encrypted WireGuard mesh between the nodes staff enable it on, for private networks that span nodes. `range` is where nodes get their overlay addresses; `nodes` are the enabled ones (`status` is `ok`, `pending` until the node has its current settings and peers, `needs_update` for an agent too old, or `problem` with `status_note`); `pairs` is the link between every two of them: `up`, `starting` (enabled or changed in the last five minutes), `down` (no handshake for five minutes) or `unknown` (neither node has reported lately). No answer carries a private key: each node makes its own and keeps it."),
+			put("/api/v1/overlay/settings", "Set the overlay address range").can("node:update").in(obj("range", tStr)).out(ok(service.OverlayView{})).
+				note("An IPv4 range between a /16 and a /28 inside 100.64.0.0/10, which customer private networks can never use. Refused when it overlaps an IP pool or holds a node's address, and while the overlay is enabled on any node."),
+			put("/api/v1/overlay/nodes/:nodeId", "Enable the overlay on a node").can("node:update").in(service.OverlayNodeInput{}).out(ok(service.OverlayView{})).
+				note("`listen_port` is the UDP port (0 uses 51820); `endpoint` the IPv4 address the other nodes reach this one at, empty for the address the panel uses. The node's agent makes a key pair, creates the interface `mvw0` with the node's overlay address, a /32 route per peer and its firewall rules, and answers with its public key; it refuses a range that overlaps one of its own addresses or routes. Nothing is recorded when it cannot. The other enabled nodes then get the new list; one that does not answer gets it at its next check. Sent again for an enabled node it changes the port or endpoint and keeps the key and address."),
+			del("/api/v1/overlay/nodes/:nodeId", "Disable the overlay on a node").can("node:update").q("force").out(ok(service.OverlayView{})).
+				note("Removes the interface, the firewall rules and the key from the node, and the node from the others' lists. A node that does not answer is refused unless `force=true`: the others then drop it and it keeps an interface nothing talks to."),
+			post("/api/v1/overlay/check", "Check the overlay on its nodes now").can("node:update").out(ok(service.OverlayView{})).
+				note("Asks every enabled node, each on its own, sends its settings again where they differ, and returns the mesh as it then stands."),
 		),
 		group("Templates and plans",
 			get("/api/v1/templates", "List templates").can("signed-in").q("include_nodes").out(handler.SuccessResponse{}).
@@ -914,7 +927,7 @@ var apiWebhooks = map[string]apiWebhook{
 		summary: "Operator alert",
 		desc: "Sent to the alert webhook (Alerts page) in the JSON format; Slack and Discord formats post a line of text instead. " +
 			"With a signing secret, `X-Webhook-Signature` is the hex HMAC-SHA256 of the raw body. `status` is `firing`, `resolved` or `event`; " +
-			"`kind` is `node_offline`, `node_silent`, `storage_pool`, `firewall_off`, `backup_failed`, `job_failed` or `network_drift`. Fields may be added; none are renamed or removed.",
+			"`kind` is `node_offline`, `node_silent`, `storage_pool`, `firewall_off`, `backup_failed`, `job_failed`, `network_drift` or `overlay_link`. Fields may be added; none are renamed or removed.",
 		body: service.AlertWebhookPayload{},
 	},
 }

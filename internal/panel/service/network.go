@@ -288,6 +288,10 @@ func addPortForwardTx(ctx context.Context, tx *gorm.DB, vm *models.VM, networkID
 	if inBlock > 0 {
 		return nil, ErrPortAlreadyInUse
 	}
+	// The node's private network overlay listens on its own port.
+	if p := overlayPort(ctx, tx, vm.NodeID); p > 0 && p == req.ExternalPort {
+		return nil, ErrPortAlreadyInUse
+	}
 	// The node's hostname router listens on 80 and 443.
 	if req.ExternalPort == 80 || req.ExternalPort == 443 {
 		var routed int64
@@ -870,6 +874,20 @@ func (s *NetworkService) PoolVMs(ctx context.Context, poolID string) []string {
 // again, as a pool's DHCP switch needs. Errors are logged: the switch is saved.
 func (s *NetworkService) ResyncPool(ctx context.Context, poolID string) {
 	if _, err := s.ResyncVMs(ctx, s.PoolVMs(ctx, poolID)); err != nil {
+		slog.WarnContext(ctx, "pool change not sent to every node yet", "pool_id", poolID, "error", err)
+	}
+}
+
+// ResyncPoolSettled is ResyncPool for the VMs that are on their node
+// already. One that is still being created is left out: there is nothing on
+// the node to configure yet, and it is built with the pool's current settings.
+func (s *NetworkService) ResyncPoolSettled(ctx context.Context, poolID string) {
+	var ids []string
+	if all := s.PoolVMs(ctx, poolID); len(all) > 0 {
+		s.db.WithContext(ctx).Model(&models.VM{}).
+			Where("id IN ? AND status NOT IN ?", all, []models.VMStatus{models.VMStatusCreating, models.VMStatusDeleting}).Pluck("id", &ids)
+	}
+	if _, err := s.ResyncVMs(ctx, ids); err != nil {
 		slog.WarnContext(ctx, "pool change not sent to every node yet", "pool_id", poolID, "error", err)
 	}
 }

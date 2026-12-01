@@ -463,8 +463,10 @@ func buildCommandConfig(ctx context.Context, logger *slog.Logger, vm *models.VM,
 	// The resolvers come from the pools, read now: a pool edited since
 	// the enqueue is what the guest should get.
 	var dns, v6dns []string
+	mtu := 0
 	if opDB := workerDB(); opDB != nil && params.IPAddress != "" {
-		dns = vmAddressFacts(ctx, opDB, vm.ID)[hostIP(params.IPAddress)].DNS
+		facts := vmAddressFacts(ctx, opDB, vm.ID)[hostIP(params.IPAddress)]
+		dns, mtu = facts.DNS, facts.MTU
 		v6dns, _ = vmIPv6Facts(ctx, opDB, vm.ID)
 	}
 	if len(v6dns) == 0 {
@@ -506,6 +508,7 @@ func buildCommandConfig(ctx context.Context, logger *slog.Logger, vm *models.VM,
 					Ipv6Gateway: params.IPv6Gateway,
 					Ipv6Dns:     v6dns,
 					Dns:         dns,
+					Mtu:         int32(mtu),
 				},
 			},
 			BandwidthLimits: &pb.BandwidthLimit{
@@ -1421,6 +1424,7 @@ func (w *VMOperationWorker) handleConfigureNetwork(ctx context.Context, client p
 		Ipv6Dns:      v6dns,
 		Dns:          facts[hostIP(params.IPAddress)].DNS,
 		DhcpServer:   facts[hostIP(params.IPAddress)].DHCP,
+		Mtu:          int32(facts[hostIP(params.IPAddress)].MTU),
 	}
 	if params.IPv6Prefix != "" {
 		iface.Ipv6Extra = v6extra
@@ -1437,6 +1441,7 @@ func (w *VMOperationWorker) handleConfigureNetwork(ctx context.Context, client p
 			BridgeName: params.IPBridges[ip],
 			Netmask:    int32(params.IPPrefixes[ip]),
 			DhcpServer: facts[hostIP(ip)].DHCP,
+			Mtu:        int32(facts[hostIP(ip)].MTU),
 		})
 	}
 

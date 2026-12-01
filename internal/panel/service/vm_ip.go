@@ -69,11 +69,17 @@ func (s *NetworkService) AssignIPAddress(ctx context.Context, vmID, poolID, requ
 		if perr != nil {
 			return nil, fmt.Errorf("failed to list pools for node: %w", perr)
 		}
+		// A customer's private network is never an automatic choice: the VM
+		// would join that customer's bridge.
+		private, perr := vpcBridges(ctx, s.db)
+		if perr != nil {
+			return nil, perr
+		}
 		candidates = candidates[:0]
 		for i := range pools {
 			// This creates an IPv4 interface. An IPv6 pool is assigned through
 			// the IPv6 action instead; picking one here used to be possible.
-			if pools[i].Family == models.IPFamilyIPv6 || pools[i].NAT {
+			if pools[i].Family == models.IPFamilyIPv6 || pools[i].NAT || private[pools[i].Bridge] {
 				continue
 			}
 			candidates = append(candidates, pools[i].ID)

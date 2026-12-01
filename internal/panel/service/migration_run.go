@@ -239,6 +239,11 @@ func (m *MigrationService) launch(ctx context.Context, row *models.VMMigration, 
 	}
 
 	m.setPhase(ctx, row, phasePreparing)
+	// The VM's private networks are built on the destination, and linked to
+	// the nodes their other VMs are on, before the VM is defined there.
+	if err := m.vms.syncVMNetworks(ctx, vm.ID, dst.ID); err != nil {
+		return fmt.Errorf("the VM's private network could not be built on node %s: %w", dst.Name, err)
+	}
 	srcInfo, err := m.migrationInfo(ctx, src, &pb.GetMigrationInfoRequest{VmId: vm.ID, IncludePayload: true})
 	if err != nil {
 		return fmt.Errorf("node %s could not describe the VM: %w", src.Name, err)

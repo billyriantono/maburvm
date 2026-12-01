@@ -64,6 +64,12 @@ type Facts struct {
 	// LibvirtSecrets: libvirt's secret driver answered, so it can hold a Ceph
 	// cluster's key.
 	LibvirtSecrets bool
+
+	// Modules says which of the kernel modules the private network overlay
+	// uses ("wireguard", "vxlan", "sch_ingress", "cls_flower") are loaded or
+	// can be; IPVXLAN that the ip command can set a VXLAN interface up.
+	Modules map[string]bool
+	IPVXLAN bool
 }
 
 // BridgeFacts is one bridge the panel attaches VMs to.
@@ -196,6 +202,7 @@ func Evaluate(f Facts) []Check {
 	out = append(out, evalTools(f.Tools)...)
 	out = append(out, evalOptionalHardware(f)...)
 	out = append(out, evalCeph(f)...)
+	out = append(out, evalOverlay(f)...)
 
 	switch f.TimeSynced {
 	case "yes":
@@ -250,6 +257,29 @@ func evalCeph(f Facts) []Check {
 		sec.Detail = "Optional, not available: libvirt's secret driver did not answer, so it cannot hold a Ceph cluster's key. Install libvirt-daemon-driver-secret (on hosts with modular daemons, start virtsecretd) to use one."
 	}
 	return []Check{cli, drv, sec}
+}
+
+// evalOverlay reports what a node needs before the private network overlay
+// can be enabled on it. Optional: a node that is not part of it passes.
+func evalOverlay(f Facts) []Check {
+	wg := pass("overlay_wireguard", "WireGuard", "The wireguard kernel module and the wg tool are available: this node can join the private network overlay.")
+	switch {
+	case !f.Modules["wireguard"]:
+		wg.Detail = "Optional, not available: the kernel has no wireguard module, so this node cannot join the private network overlay. Kernels from 5.6 carry it; on an older one install the distribution's wireguard package."
+	case !f.Tools["wg"]:
+		wg.Detail = "Optional, not installed: without the wg tool this node cannot join the private network overlay. Install wireguard-tools."
+	}
+	vx := pass("overlay_vxlan", "VXLAN", "The vxlan kernel module is available and the ip and bridge commands can set it up: private networks can reach this node from other nodes.")
+	switch {
+	case !f.Modules["vxlan"]:
+		vx.Detail = "Optional, not available: the kernel has no vxlan module, so a private network cannot reach this node from another node."
+	case !f.IPVXLAN || !f.Tools["bridge"]:
+		vx.Detail = "Optional, not available: the ip or bridge command here cannot set up VXLAN, so a private network cannot reach this node from another node. Install a current iproute2."
+	case !f.Tools["tc"] || !f.Modules["sch_ingress"] || !f.Modules["cls_flower"]:
+		// The filters that keep a private network's gateway and DHCP on their own node.
+		vx.Detail = "Optional, not available: without the tc command and the sch_ingress and cls_flower kernel modules a private network cannot reach this node from another node. Install iproute2 and the kernel's extra modules package."
+	}
+	return []Check{wg, vx}
 }
 
 func evalBridge(b BridgeFacts) Check {

@@ -69,6 +69,9 @@ type LinuxNetwork struct {
 	// NICs are the guest's further cards. The default route stays on the
 	// first one.
 	NICs []GuestNIC
+	// MTU of the first card; 0 leaves the guest's default. A private network
+	// spanning nodes needs it: its frames travel in VXLAN inside WireGuard.
+	MTU int
 }
 
 // GuestNIC is a further card of a guest and the IPv4 addresses on it.
@@ -93,6 +96,9 @@ func (n LinuxNetwork) Validate() error {
 	}
 	if err := ValidateExtra(n.Extra); err != nil {
 		return err
+	}
+	if n.MTU != 0 && (n.MTU < 576 || n.MTU > 9216) {
+		return fmt.Errorf("invalid MTU %d", n.MTU)
 	}
 	if err := validateDNS(append(append([]string{}, n.DNS...), n.IPv6DNS...)); err != nil {
 		return err
@@ -152,8 +158,15 @@ func NetworkdUnit(n LinuxNetwork) string {
 	var b strings.Builder
 	b.WriteString("[Match]\n")
 	fmt.Fprintf(&b, "MACAddress=%s\n\n", strings.ToLower(n.MAC))
-	if n.IPv6Address != "" {
-		b.WriteString("[Link]\nIPv6LinkLocalAddressGenerationMode=eui64\n\n")
+	if n.IPv6Address != "" || n.MTU > 0 {
+		b.WriteString("[Link]\n")
+		if n.IPv6Address != "" {
+			b.WriteString("IPv6LinkLocalAddressGenerationMode=eui64\n")
+		}
+		if n.MTU > 0 {
+			fmt.Fprintf(&b, "MTUBytes=%d\n", n.MTU)
+		}
+		b.WriteString("\n")
 	}
 	b.WriteString("[Network]\n")
 	fmt.Fprintf(&b, "Address=%s/%d\n", n.Address, n.Prefix)

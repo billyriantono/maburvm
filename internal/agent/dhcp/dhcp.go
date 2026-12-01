@@ -36,6 +36,8 @@ type Host struct {
 	Prefix  int      `json:"prefix"`
 	Gateway string   `json:"gateway,omitempty"`
 	DNS     []string `json:"dns,omitempty"`
+	// MTU, when not 0, is the interface MTU the guest is told (option 26).
+	MTU int `json:"mtu,omitempty"`
 }
 
 func (h Host) validate() error {
@@ -58,6 +60,10 @@ func (h Host) validate() error {
 			return fmt.Errorf("invalid DNS server %q", d)
 		}
 	}
+	// 576 is the least a DHCP client must accept.
+	if h.MTU != 0 && (h.MTU < 576 || h.MTU > 9000) {
+		return fmt.Errorf("invalid MTU %d", h.MTU)
+	}
 	return nil
 }
 
@@ -65,6 +71,7 @@ func (h Host) validate() error {
 type subnet struct {
 	network, mask, gateway string
 	dns                    []string
+	mtu                    int
 }
 
 // Config is the dnsmasq configuration for one bridge. Hosts are sorted so the
@@ -75,10 +82,10 @@ func Config(bridge, pidFile string, hosts []Host) string {
 	tag := map[string]int{}
 	for _, h := range hosts {
 		_, n, _ := net.ParseCIDR(fmt.Sprintf("%s/%d", h.IP, h.Prefix))
-		key := n.String() + "|" + h.Gateway + "|" + strings.Join(h.DNS, ",")
+		key := n.String() + "|" + h.Gateway + "|" + strings.Join(h.DNS, ",") + "|" + strconv.Itoa(h.MTU)
 		if _, ok := tag[key]; !ok {
 			tag[key] = len(subnets)
-			subnets = append(subnets, subnet{network: n.IP.String(), mask: net.IP(n.Mask).String(), gateway: h.Gateway, dns: h.DNS})
+			subnets = append(subnets, subnet{network: n.IP.String(), mask: net.IP(n.Mask).String(), gateway: h.Gateway, dns: h.DNS, mtu: h.MTU})
 		}
 	}
 	var b strings.Builder
@@ -100,6 +107,9 @@ func Config(bridge, pidFile string, hosts []Host) string {
 		}
 		if len(v4) > 0 {
 			fmt.Fprintf(&b, "dhcp-option=tag:s%d,option:dns-server,%s\n", i, strings.Join(v4, ","))
+		}
+		if s.mtu > 0 {
+			fmt.Fprintf(&b, "dhcp-option=tag:s%d,option:mtu,%d\n", i, s.mtu)
 		}
 	}
 	for _, h := range hosts {

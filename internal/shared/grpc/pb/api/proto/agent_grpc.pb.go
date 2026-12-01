@@ -73,6 +73,8 @@ const (
 	NodeAgent_SharedPoolToken_FullMethodName        = "/agent.NodeAgent/SharedPoolToken"
 	NodeAgent_SetCephCluster_FullMethodName         = "/agent.NodeAgent/SetCephCluster"
 	NodeAgent_CephStatus_FullMethodName             = "/agent.NodeAgent/CephStatus"
+	NodeAgent_SetOverlay_FullMethodName             = "/agent.NodeAgent/SetOverlay"
+	NodeAgent_GetOverlayStatus_FullMethodName       = "/agent.NodeAgent/GetOverlayStatus"
 	NodeAgent_SetFencedVMs_FullMethodName           = "/agent.NodeAgent/SetFencedVMs"
 	NodeAgent_RemoveFencedVM_FullMethodName         = "/agent.NodeAgent/RemoveFencedVM"
 	NodeAgent_PutImage_FullMethodName               = "/agent.NodeAgent/PutImage"
@@ -298,6 +300,16 @@ type NodeAgentClient interface {
 	// own, and no VM or pool that does not use Ceph is touched.
 	SetCephCluster(ctx context.Context, in *SetCephClusterRequest, opts ...grpc.CallOption) (*SetCephClusterResponse, error)
 	CephStatus(ctx context.Context, in *CephStatusRequest, opts ...grpc.CallOption) (*CephStatusResponse, error)
+	// Private network overlay: an encrypted WireGuard mesh between the nodes
+	// staff enable it on. SetOverlay creates or updates this node's interface
+	// (mvw0), its peers, a /32 route per peer and the firewall rules that go
+	// with them; with enabled false it removes all of that and the key. The
+	// private key is generated on the node and never leaves it.
+	// GetOverlayStatus reads what is in place and each peer's last handshake.
+	// Neither touches another interface, address or route. An agent without
+	// them answers Unimplemented.
+	SetOverlay(ctx context.Context, in *SetOverlayRequest, opts ...grpc.CallOption) (*SetOverlayResponse, error)
+	GetOverlayStatus(ctx context.Context, in *GetOverlayStatusRequest, opts ...grpc.CallOption) (*GetOverlayStatusResponse, error)
 	// SetFencedVMs replaces the list of VMs that were recovered onto another
 	// node while this one was down ("vm_recovery" feature). The agent never
 	// starts one and turns its autostart off; it does not stop one that runs.
@@ -887,6 +899,26 @@ func (c *nodeAgentClient) CephStatus(ctx context.Context, in *CephStatusRequest,
 	return out, nil
 }
 
+func (c *nodeAgentClient) SetOverlay(ctx context.Context, in *SetOverlayRequest, opts ...grpc.CallOption) (*SetOverlayResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetOverlayResponse)
+	err := c.cc.Invoke(ctx, NodeAgent_SetOverlay_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeAgentClient) GetOverlayStatus(ctx context.Context, in *GetOverlayStatusRequest, opts ...grpc.CallOption) (*GetOverlayStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetOverlayStatusResponse)
+	err := c.cc.Invoke(ctx, NodeAgent_GetOverlayStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *nodeAgentClient) SetFencedVMs(ctx context.Context, in *SetFencedVMsRequest, opts ...grpc.CallOption) (*SetFencedVMsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetFencedVMsResponse)
@@ -1158,6 +1190,16 @@ type NodeAgentServer interface {
 	// own, and no VM or pool that does not use Ceph is touched.
 	SetCephCluster(context.Context, *SetCephClusterRequest) (*SetCephClusterResponse, error)
 	CephStatus(context.Context, *CephStatusRequest) (*CephStatusResponse, error)
+	// Private network overlay: an encrypted WireGuard mesh between the nodes
+	// staff enable it on. SetOverlay creates or updates this node's interface
+	// (mvw0), its peers, a /32 route per peer and the firewall rules that go
+	// with them; with enabled false it removes all of that and the key. The
+	// private key is generated on the node and never leaves it.
+	// GetOverlayStatus reads what is in place and each peer's last handshake.
+	// Neither touches another interface, address or route. An agent without
+	// them answers Unimplemented.
+	SetOverlay(context.Context, *SetOverlayRequest) (*SetOverlayResponse, error)
+	GetOverlayStatus(context.Context, *GetOverlayStatusRequest) (*GetOverlayStatusResponse, error)
 	// SetFencedVMs replaces the list of VMs that were recovered onto another
 	// node while this one was down ("vm_recovery" feature). The agent never
 	// starts one and turns its autostart off; it does not stop one that runs.
@@ -1350,6 +1392,12 @@ func (UnimplementedNodeAgentServer) SetCephCluster(context.Context, *SetCephClus
 }
 func (UnimplementedNodeAgentServer) CephStatus(context.Context, *CephStatusRequest) (*CephStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CephStatus not implemented")
+}
+func (UnimplementedNodeAgentServer) SetOverlay(context.Context, *SetOverlayRequest) (*SetOverlayResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetOverlay not implemented")
+}
+func (UnimplementedNodeAgentServer) GetOverlayStatus(context.Context, *GetOverlayStatusRequest) (*GetOverlayStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetOverlayStatus not implemented")
 }
 func (UnimplementedNodeAgentServer) SetFencedVMs(context.Context, *SetFencedVMsRequest) (*SetFencedVMsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetFencedVMs not implemented")
@@ -2319,6 +2367,42 @@ func _NodeAgent_CephStatus_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeAgent_SetOverlay_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetOverlayRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeAgentServer).SetOverlay(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeAgent_SetOverlay_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeAgentServer).SetOverlay(ctx, req.(*SetOverlayRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NodeAgent_GetOverlayStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetOverlayStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeAgentServer).GetOverlayStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeAgent_GetOverlayStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeAgentServer).GetOverlayStatus(ctx, req.(*GetOverlayStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _NodeAgent_SetFencedVMs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetFencedVMsRequest)
 	if err := dec(in); err != nil {
@@ -2604,6 +2688,14 @@ var NodeAgent_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CephStatus",
 			Handler:    _NodeAgent_CephStatus_Handler,
+		},
+		{
+			MethodName: "SetOverlay",
+			Handler:    _NodeAgent_SetOverlay_Handler,
+		},
+		{
+			MethodName: "GetOverlayStatus",
+			Handler:    _NodeAgent_GetOverlayStatus_Handler,
 		},
 		{
 			MethodName: "SetFencedVMs",

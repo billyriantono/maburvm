@@ -36,6 +36,9 @@ type Config struct {
 	SSHKeys      []string // optional additional authorized keys
 	Password     string   // optional root password (plaintext) to set via chpasswd
 	UserData     string   // optional first-boot script/recipe run once per instance
+	// MTU, when not 0, is set on the guest's card: a private network that
+	// spans nodes carries less than 1500 bytes in one packet.
+	MTU int
 	// Windows renders the seed for cloudbase-init, which reads the same disc
 	// but understands a smaller vocabulary: the password is set for the
 	// Administrator account, and nothing Linux-only is written.
@@ -174,6 +177,9 @@ func windowsNetworkConfig(cfg Config) string {
 	if cfg.MACAddress != "" {
 		b.WriteString(fmt.Sprintf("    match:\n      macaddress: \"%s\"\n", strings.ToLower(cfg.MACAddress)))
 	}
+	if cfg.MTU > 0 {
+		b.WriteString(fmt.Sprintf("    mtu: %d\n", cfg.MTU))
+	}
 	if cfg.IPAddress == "" || cfg.Prefix <= 0 {
 		b.WriteString("    dhcp4: true\n")
 		return b.String()
@@ -290,6 +296,9 @@ func networkConfig(cfg Config) string {
 		b.WriteString("    match:\n")
 		b.WriteString(fmt.Sprintf("      macaddress: \"%s\"\n", strings.ToLower(cfg.MACAddress)))
 		b.WriteString("    set-name: eth0\n")
+	}
+	if cfg.MTU > 0 {
+		b.WriteString(fmt.Sprintf("    mtu: %d\n", cfg.MTU))
 	}
 
 	if cfg.IPAddress != "" && cfg.Prefix > 0 {

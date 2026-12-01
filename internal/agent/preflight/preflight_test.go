@@ -253,6 +253,36 @@ func TestCephChecksAreOptional(t *testing.T) {
 	}
 }
 
+func TestOverlayChecksAreOptional(t *testing.T) {
+	f := healthy() // no wireguard, no vxlan
+	checks := Evaluate(f)
+	if w := Worst(checks); w != Pass {
+		t.Fatalf("a node that cannot join the overlay must still pass, got %s", w)
+	}
+	for _, id := range []string{"overlay_wireguard", "overlay_vxlan"} {
+		if c := byID(t, checks, id); c.Status != Pass || !strings.HasPrefix(c.Detail, "Optional") || c.Fix != "" {
+			t.Errorf("%s: %+v", id, c)
+		}
+	}
+	f.Modules = map[string]bool{"wireguard": true, "vxlan": true}
+	if c := byID(t, Evaluate(f), "overlay_wireguard"); !strings.Contains(c.Detail, "wireguard-tools") {
+		t.Errorf("the module without the wg tool: %+v", c)
+	}
+	if c := byID(t, Evaluate(f), "overlay_vxlan"); !strings.Contains(c.Detail, "iproute2") {
+		t.Errorf("the module without ip support: %+v", c)
+	}
+	f.Tools["wg"], f.Tools["bridge"], f.IPVXLAN = true, true, true
+	if c := byID(t, Evaluate(f), "overlay_vxlan"); !strings.Contains(c.Detail, "cls_flower") {
+		t.Errorf("VXLAN without the filters that keep the gateway local: %+v", c)
+	}
+	f.Tools["tc"], f.Modules["sch_ingress"], f.Modules["cls_flower"] = true, true, true
+	for _, id := range []string{"overlay_wireguard", "overlay_vxlan"} {
+		if c := byID(t, Evaluate(f), id); c.Status != Pass || strings.Contains(c.Detail, "Optional") {
+			t.Errorf("%s: %+v", id, c)
+		}
+	}
+}
+
 // A QEMU built with modules lists rbd whether or not the module is there.
 func TestRBDNeedsItsModuleWhenQEMUHasModules(t *testing.T) {
 	listed := []string{"raw", "qcow2", "rbd"}

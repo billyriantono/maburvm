@@ -91,6 +91,32 @@ reach the cluster's monitors (TCP 3300 and 6789) and OSDs (TCP 6800-7300) on
 the cluster's public network. The cluster's side is in
 [runbooks.md](runbooks.md#10-attaching-an-existing-ceph-cluster).
 
+**Private network overlay (optional).** A node joins the encrypted mesh
+between nodes only when staff enable it there (admin guide, section 5.4a);
+nothing is installed or created otherwise. Such a node needs:
+
+- the `wireguard` kernel module (part of the kernel from 5.6; on an older
+  kernel install the distribution's `wireguard` package);
+- `wireguard-tools` (the `wg` command, which the agent uses to configure the
+  interface and read handshakes);
+- for private networks that span nodes: the `vxlan`, `sch_ingress` and
+  `cls_flower` kernel modules and a current `iproute2` (`ip`, `bridge` and
+  `tc`). All are part of any current distribution; on Ubuntu the modules come
+  with the kernel's `linux-modules-extra` package where the base one lacks
+  them.
+
+The host checks show them as "WireGuard" and "VXLAN"; they are optional and
+never fail a node. VXLAN between nodes (UDP 4789) travels inside the
+WireGuard link, so no further port is opened anywhere. **Open the node's overlay UDP port (default 51820, set per
+node) from every other enabled node's endpoint address, in both directions,**
+on any firewall outside the node: a router ACL, a provider's security group.
+On the node itself the agent adds the accept to iptables when the node's
+`INPUT` path filters; an nftables table of your own is yours to open. A node
+behind NAT needs that UDP port forwarded to it and its public address set as
+the endpoint on the node's page. The interface's MTU is 1420, which assumes
+the path between two sites carries 1500 bytes; lower it with
+`MABURVM_OVERLAY_MTU` where it does not.
+
 **DHCP for IP pools.** A pool with DHCP turned on is served by `dnsmasq`
 (`dnsmasq-base` on Debian and Ubuntu, usually present with libvirt; `dnsmasq` on
 the RHEL family), version 2.81 or later. The agent runs one per bridge with
@@ -219,9 +245,10 @@ Kept by the agent while it runs:
 | DHCP leases of pools that ask for it, one dnsmasq per bridge (stopped with the agent, started again by it) | `/var/lib/maburvm/dhcp-hosts.json`, `dhcp-<bridge>.conf` and `.pid` there |
 | A managed block in root's `authorized_keys` accepting the other nodes' migration keys, each only from that node's address and only for the agent's migration shell | `/root/.ssh/authorized_keys` |
 | The SSH wrapper moves use, with strict host key checking | `/usr/bin/maburvm-migration-ssh` |
-| iptables and ip6tables chains | `MABURVM-FIREWALL` (VM firewalls), `MABURVM-NAT` (port forwards and NAT VPS), `MABURVM-FIP`, `MABURVM-FIP-FWD`, `MABURVM-FIP-POST` (floating IPs), `MABURVM-VPC-POST`, `MABURVM-ANTISPOOF`, `MABURVM-SCANGUARD`, `MABURVM-SCANCOUNT`, `MABURVM-SYNLIMIT` (per-guest connection counters, the outbound connection limit, quarantines and IPv4 null-routes), `MABURVM-NULLROUTE` (ip6tables: IPv6 null-routes, created only once one is set), `MABURVM-CONSOLE` (closes console ports of VMs started before consoles moved to loopback) |
+| iptables and ip6tables chains | `MABURVM-FIREWALL` (VM firewalls), `MABURVM-NAT` (port forwards and NAT VPS), `MABURVM-FIP`, `MABURVM-FIP-FWD`, `MABURVM-FIP-POST` (floating IPs; its first rule, `maburvm-bridged-no-nat`, keeps every NAT rule off bridged frames, which `br_netfilter` would otherwise show to them: a private network's VMs reach their router across a bridge), `MABURVM-VPC-POST`, `MABURVM-ANTISPOOF`, `MABURVM-SCANGUARD`, `MABURVM-SCANCOUNT`, `MABURVM-SYNLIMIT` (per-guest connection counters, the outbound connection limit, quarantines and IPv4 null-routes), `MABURVM-NULLROUTE` (ip6tables: IPv6 null-routes, created only once one is set), `MABURVM-CONSOLE` (closes console ports of VMs started before consoles moved to loopback; its first rule accepts loopback, which the agent uses to reach every console) |
 | libvirt network filters | `maburvm-clean-traffic*`, `maburvm-antispoof-*` |
-| A network namespace per private network (VPC) | `maburvm-vpc-*` |
+| Per private network (VPC) on the node: a router network namespace, a guest bridge and veth links; and, while the VPC has VMs on other nodes too, a VXLAN interface on that bridge with its own tc filters and forwarding entries (admin guide, section 5.4b) | `mvpc-<id>`; `mvb<id>`, `mvi<id>`, `mvu<id>`, `mve<id>`; `mvx<id>`; saved in `/var/lib/maburvm/vpc-config.json` |
+| Where staff enabled the private network overlay: the WireGuard interface with the node's overlay address and a /32 route per other node, its private key (mode 0600, never sent anywhere) and saved settings, and five iptables chains (written when staff enable it on the node, removed when they disable it) | `mvw0`; `/var/lib/maburvm/overlay/` (`private.key`, `overlay.json`); `MABURVM-OVERLAY-IN` (filter table: accepts the overlay UDP port from the other nodes' endpoints, and VXLAN on UDP 4789 arriving on `mvw0`; only where the node's `INPUT` path can drop), `MABURVM-OVERLAY-FWD` (mangle table: drops traffic routed through `mvw0`), `MABURVM-OVERLAY-PRE` (mangle table, first in `PREROUTING`: drops anything from `mvw0` but VXLAN and ICMP; matches nothing else, so bridged traffic is untouched), `MABURVM-OVERLAY-OUT` (mangle table, first in `OUTPUT`: drops what the node sends to the overlay range by any way but `mvw0`), `MABURVM-OVERLAY-LOCAL` (mangle table, first in `INPUT`: drops VXLAN, UDP 4789, addressed to the node that did not arrive on `mvw0`, and packets to or from the overlay range reaching the node by any way but `mvw0` or `lo`) |
 | Speed limits on VM interfaces | tc and libvirt interface bandwidth |
 | IPv6 routes and neighbour entries for routed prefixes, and NDP proxy entries for each guest's `::1` and further addresses | on the bridge |
 | The shared pools the node is a member of, and a mount unit per NFS pool (written when staff add the node to the pool, removed when they take it out) | `/var/lib/maburvm/shared-pools.json`, `/etc/systemd/system/var-lib-maburvm-pools-<pool id>.mount`, mounted at `/var/lib/maburvm/pools/<pool id>` |
@@ -237,7 +264,10 @@ Kept by the agent while it runs:
 The agent checks every five minutes that each VM's firewall, NAT, port
 forwards and anti-spoofing rules are still installed and puts back what is
 missing; a node that needs this three times in an hour raises an alert. After a
-reboot it restores VM network rules and rebuilds VPCs.
+reboot it restores VM network rules and rebuilds VPCs. The private network
+overlay, where enabled, and the VXLAN links of private networks that span
+nodes are checked and restored the same way, from the node's own saved
+settings.
 
 **Bridge netfilter.** VM firewalls and the outbound connection limit filter
 nothing unless `br_netfilter` is loaded and the two sysctls are 1. Where it is
@@ -281,6 +311,8 @@ node's page in the panel lists what the agent runs with.
 |---|---|---|
 | `MABURVM_NAT_ADDRESS` | the default route's source address | The IPv4 address port forwards and NAT VPS ports are published on. Must be an address the node holds and not a floating IP. |
 | `MABURVM_BRIDGE_NETFILTER` | unset | `enforce` turns bridge netfilter on at start ([section 5](#5-what-the-agent-changes-on-a-host)). |
+| `MABURVM_OVERLAY_MTU` | `1420` | MTU of the private network overlay's interface `mvw0`, 1280 to 9000. Lower it when the path to another site carries less than 1500 bytes (the path's MTU minus 80). Applied at the agent's next start or check. |
+| `MABURVM_VXLAN_PORT` | `4789` | UDP port private networks that span nodes use between nodes, inside the overlay only. It must be the same on every node. Change it only when something else on a node already receives VXLAN on 4789. |
 | `MABURVM_VLAN_BRIDGES` | none | Bridges that may carry per-VM VLANs, each with its uplink: `br1:bond0,br2:eth3`. A VLAN on any other bridge is refused. Once bridges are set on the node's page in the panel (VLAN trunking), those win; "Use the agent's environment" there goes back to this. |
 
 **Disks, templates and ISOs**

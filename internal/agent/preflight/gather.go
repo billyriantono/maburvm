@@ -105,10 +105,19 @@ func Gather(ctx context.Context, o Options) Facts {
 	}
 
 	f.Tools = map[string]bool{}
-	for _, name := range append(ToolNames(), "ceph", "rbd") {
+	for _, name := range append(ToolNames(), "ceph", "rbd", "wg", "bridge", "tc") {
 		_, err := exec.LookPath(name)
 		f.Tools[name] = err == nil
 	}
+
+	f.Modules = map[string]bool{}
+	for _, m := range []string{"wireguard", "vxlan", "sch_ingress", "cls_flower"} {
+		f.Modules[m] = moduleAvailable(ctx, m)
+	}
+	// ip prints the VXLAN usage (to stderr, with an error status) only when
+	// it knows the type.
+	out, _ := run(ctx, "ip", "link", "help", "vxlan")
+	f.IPVXLAN = strings.Contains(out, "VNI")
 
 	plain, secure := hwprofile.FindFirmware(hwprofile.Exists)
 	f.UEFI, f.SecureBoot = plain != nil, secure != nil
@@ -123,6 +132,16 @@ func Gather(ctx context.Context, o Options) Facts {
 		}
 	}
 	return f
+}
+
+// moduleAvailable reports a kernel module that is loaded, built in or can be
+// loaded. It loads nothing.
+func moduleAvailable(ctx context.Context, name string) bool {
+	if _, err := os.Stat("/sys/module/" + name); err == nil {
+		return true
+	}
+	_, err := run(ctx, "modinfo", name)
+	return err == nil
 }
 
 func bridgeFacts(name string) BridgeFacts {

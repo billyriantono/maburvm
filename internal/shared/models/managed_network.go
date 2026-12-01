@@ -30,9 +30,9 @@ type ManagedNetwork struct {
 	UpdatedAt time.Time      `json:"updated_at" gorm:"not null;default:NOW()"`
 	DeletedAt gorm.DeletedAt `json:"-" gorm:"index"`
 
-	// Region is filled for listings from the node this network sits on. A VPC
-	// lives in a router namespace on ONE node, so it belongs to exactly one
-	// region — it does NOT span them. Surfacing it stops a customer picking a
+	// Region is filled for listings from the node this network was created
+	// on. A VPC reaches other regions only through the private network
+	// overlay (PlaceableRegions). Surfacing it stops a customer picking a
 	// network in the wrong location.
 	RegionID      string `json:"region_id,omitempty" gorm:"-"`
 	RegionName    string `json:"region_name,omitempty" gorm:"-"`
@@ -40,6 +40,19 @@ type ManagedNetwork struct {
 	// Nameservers are a VPC's resolvers for its VMs, filled from its address
 	// pool for listings; empty is the built-in ones.
 	Nameservers string `json:"nameservers" gorm:"-"`
+
+	// VNI is the VPC's VXLAN network id, given the first time it has VMs on
+	// more than one node; 0 until then. Read-only here: it is written by
+	// column name when it is allocated.
+	VNI int `json:"vni,omitempty" gorm:"column:vni;->"`
+	// Nodes are the nodes a VPC is on and MTU what its guests are told to
+	// use (0: the usual 1500); both filled for listings.
+	Nodes []VPCNodeView `json:"nodes,omitempty" gorm:"-"`
+	MTU   int           `json:"mtu,omitempty" gorm:"-"`
+	// PlaceableNodes are the nodes a new VM of the VPC may be put on,
+	// PlaceableRegions the ids of the regions those nodes are in.
+	PlaceableNodes   []VPCNodeView `json:"placeable_nodes,omitempty" gorm:"-"`
+	PlaceableRegions []string      `json:"placeable_region_ids,omitempty" gorm:"-"`
 }
 
 // TableName specifies the table name for ManagedNetwork.

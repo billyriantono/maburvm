@@ -104,6 +104,26 @@ func TestIPAMServiceAllocateAddressAssignsFirstAvailable(t *testing.T) {
 	require.Equal(t, &vmID, allocated.VMID)
 }
 
+// While the overlay is enabled on a node, a pool over its range is refused:
+// the nodes route those addresses into their links.
+func TestIPAMServiceCreatePoolRefusesTheOverlayRange(t *testing.T) {
+	db := setupIPAMServiceTestDB(t)
+	svc := NewIPAMService(db, repository.NewIPAMRepository(db))
+	ctx := context.Background()
+	pool := func(cidr string) *CreateIPPoolRequest {
+		return &CreateIPPoolRequest{Name: cidr, Family: models.IPFamilyIPv4, CIDR: cidr, NAT: true}
+	}
+	_, err := svc.CreatePool(ctx, pool("100.96.0.0/28"))
+	require.NoError(t, err, "no node has the overlay: its range is free")
+
+	require.NoError(t, db.Exec(`CREATE TABLE overlay_nodes (node_id TEXT PRIMARY KEY, address TEXT)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO overlay_nodes VALUES ('n1', '100.96.0.1')`).Error)
+	_, err = svc.CreatePool(ctx, pool("100.96.0.0/25"))
+	require.ErrorContains(t, err, "overlay range 100.96.0.0/24")
+	_, err = svc.CreatePool(ctx, pool("100.97.0.0/28"))
+	require.NoError(t, err)
+}
+
 func TestIPAMServiceAllocateAddressReturnsNoAvailable(t *testing.T) {
 	db := setupIPAMServiceTestDB(t)
 	svc := NewIPAMService(db, repository.NewIPAMRepository(db))

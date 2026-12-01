@@ -109,6 +109,57 @@ func TestVMServiceCreateVMAutoAssignAllPoolsFull(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoAvailableIPAddress)
 }
 
+// A customer's private network has a pool listed on every node it is built
+// on. Picking a pool for an ordinary order must never take it: the VM would
+// sit on that customer's bridge with one of their addresses.
+func TestVMServiceCreateVMAutoAssignSkipsPrivateNetworks(t *testing.T) {
+	db := setupVMIPAMTestDB(t)
+	user, node, tmpl := seedVMIPAMDependencies(t, db)
+	other := "11111111-2222-3333-4444-555555555555"
+	require.NoError(t, db.Exec(`INSERT INTO managed_networks (id, name, type, bridge, subnet, gateway, node_id, user_id) VALUES ('vpc-1', 'theirs', 'vpc', 'mvbaaaaaaaa', '10.0.0.0/24', '10.0.0.1', ?, ?)`, node.ID, other).Error)
+	vpcPool := &models.IPPool{Name: "vpc-aaaaaaaa", Family: models.IPFamilyIPv4, CIDR: "10.0.0.0/24", Bridge: "mvbaaaaaaaa", Gateway: "10.0.0.1"}
+	require.NoError(t, db.Create(vpcPool).Error)
+	require.NoError(t, db.Exec(`INSERT INTO ip_pool_nodes (pool_id, node_id) VALUES (?, ?)`, vpcPool.ID, node.ID).Error)
+	require.NoError(t, db.Create(&models.IPAddress{PoolID: vpcPool.ID, Address: "10.0.0.10", Family: models.IPFamilyIPv4, Status: models.IPAddressStatusAvailable}).Error)
+
+	svc := NewVMService(db, repository.NewVMRepository(db), repository.NewNodeRepository(db), repository.NewTemplateRepository(db), nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_, err := svc.CreateVM(context.Background(), &CreateVMRequest{
+		UserID: user.ID.String(), Hostname: "auto.example.test", OSTemplateID: tmpl.ID,
+		Resources: models.Resources{CPU: 1, RAM: 512, Disk: 10}, NodeID: node.ID, AutoAssignIP: true,
+	})
+	require.ErrorIs(t, err, ErrNoUsablePool)
+	var a models.IPAddress
+	require.NoError(t, db.First(&a, "address = ?", "10.0.0.10").Error)
+	require.Equal(t, models.IPAddressStatusAvailable, a.Status)
+}
+
+// An address added to a running VM with no pool named (an IP request granted
+// by itself, say) never comes from a customer's private network either: its
+// pool is listed on every node the network spans to.
+func TestAssignIPAddressAutoSkipsPrivateNetworks(t *testing.T) {
+	ctx := context.Background()
+	db := setupVMIPAMTestDB(t)
+	user, node, tmpl := seedVMIPAMDependencies(t, db)
+	require.NoError(t, db.Exec(`INSERT INTO managed_networks (id, name, type, bridge, subnet, gateway, node_id, user_id) VALUES ('vpc-1', 'theirs', 'vpc', 'mvbaaaaaaaa', '10.0.0.0/24', '10.0.0.1', ?, ?)`,
+		node.ID, "11111111-2222-3333-4444-555555555555").Error)
+	vpcPool := &models.IPPool{Name: "vpc-aaaaaaaa", Family: models.IPFamilyIPv4, CIDR: "10.0.0.0/24", Bridge: "mvbaaaaaaaa", Gateway: "10.0.0.1"}
+	require.NoError(t, db.Create(vpcPool).Error)
+	require.NoError(t, db.Exec(`INSERT INTO ip_pool_nodes (pool_id, node_id) VALUES (?, ?)`, vpcPool.ID, node.ID).Error)
+	require.NoError(t, db.Create(&models.IPAddress{PoolID: vpcPool.ID, Address: "10.0.0.10", Family: models.IPFamilyIPv4, Status: models.IPAddressStatusAvailable}).Error)
+	vm := &models.VM{UserID: user.ID.String(), NodeID: node.ID, Hostname: "extra.example.test", OSTemplateID: tmpl.ID, Status: models.VMStatusRunning}
+	require.NoError(t, db.Create(vm).Error)
+
+	net := NewNetworkService(db, repository.NewNetworkRepository(db), repository.NewFirewallRepository(db),
+		repository.NewVMRepository(db), repository.NewNodeRepository(db), nil)
+	net.SetIPAMService(NewIPAMService(db, repository.NewIPAMRepository(db)))
+	_, err := net.AssignIPAddress(ctx, vm.ID, "", "")
+	require.Error(t, err)
+	var a models.IPAddress
+	require.NoError(t, db.First(&a, "address = ?", "10.0.0.10").Error)
+	require.Equal(t, models.IPAddressStatusAvailable, a.Status)
+}
+
 func TestVMServiceCreateVMEnforcesQuota(t *testing.T) {
 	db := setupVMIPAMTestDB(t)
 	ctx := context.Background()
@@ -260,6 +311,7 @@ func setupVMIPAMTestDB(t *testing.T) *gorm.DB {
 		`CREATE TABLE vm_ipv6_prefixes (id TEXT PRIMARY KEY, pool_id TEXT NOT NULL, vm_id TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, extra_addresses TEXT NOT NULL DEFAULT '', created_at DATETIME DEFAULT CURRENT_TIMESTAMP, UNIQUE (pool_id, idx))`,
 		`CREATE TABLE ip_addresses (id TEXT PRIMARY KEY, pool_id TEXT NOT NULL, node_id TEXT, address TEXT NOT NULL, family TEXT NOT NULL, status TEXT NOT NULL, vm_id TEXT, delivery_mode TEXT NOT NULL DEFAULT 'direct', nat_mode TEXT NOT NULL DEFAULT '', user_id TEXT, note TEXT, rdns TEXT DEFAULT '', created_at DATETIME, updated_at DATETIME, deleted_at DATETIME)`,
 		`CREATE TABLE ip_pool_nodes (pool_id TEXT NOT NULL, node_id TEXT NOT NULL, PRIMARY KEY (pool_id, node_id))`,
+		`CREATE TABLE managed_networks (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'bridge', bridge TEXT, subnet TEXT, gateway TEXT, node_id TEXT, user_id TEXT, created_at DATETIME, updated_at DATETIME, deleted_at DATETIME)`,
 		`CREATE TABLE user_quotas (user_id TEXT PRIMARY KEY, max_vms INTEGER DEFAULT 0, max_vcpu INTEGER DEFAULT 0, max_ram_mb INTEGER DEFAULT 0, max_disk_gb INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, quota_mode TEXT NOT NULL DEFAULT 'legacy', policy_id TEXT, policy_version INTEGER, policy_name TEXT, policy_assigned_at DATETIME, policy_assigned_by TEXT, cap_revision_id TEXT)`,
 		`CREATE TABLE vm_disks (id TEXT PRIMARY KEY, vm_id TEXT NOT NULL, device TEXT NOT NULL, size_gb INTEGER NOT NULL, path TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'attached', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME)`,
 		`CREATE TABLE disk_quota_reservations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, vm_id TEXT NOT NULL, size_gb INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, consumed_at DATETIME)`,

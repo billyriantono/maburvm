@@ -64,6 +64,10 @@ func (s *NodeAgentService) runNetworkReconciler(ctx context.Context) {
 			// The first check after a start brings rules written by an older
 			// agent in line; that is no sign of anything rewriting them.
 			s.checkNetworkDrift(ctx, n > driftEvery)
+			// The overlay's interface, routes and firewall rules, the same way.
+			restoreOverlay(ctx, true)
+			// And the links of private networks that span nodes, which run on it.
+			restoreVPCLinks(ctx)
 		}
 	}
 }

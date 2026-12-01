@@ -534,7 +534,8 @@ func (a *Agent) ConfigureFloatingIP(ctx context.Context, req *pb.FloatingIPReque
 
 func (a *Agent) ConfigureVPC(ctx context.Context, req *pb.VPCRequest) (*pb.VPCResponse, error) {
 	return answer(ctx, a, "ConfigureVPC", req, func() (*pb.VPCResponse, error) {
-		return &pb.VPCResponse{Success: true, Bridge: "vpc-" + req.VpcId, RouterNetns: "vpcr-" + req.VpcId}, nil
+		// Vni: the link to the other nodes hosting the VPC, when one was asked for.
+		return &pb.VPCResponse{Success: true, Bridge: "vpc-" + req.VpcId, RouterNetns: "vpcr-" + req.VpcId, Vni: req.Vni}, nil
 	})
 }
 

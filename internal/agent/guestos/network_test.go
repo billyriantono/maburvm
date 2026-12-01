@@ -25,6 +25,24 @@ func TestNetworkdUnit(t *testing.T) {
 	}
 }
 
+// A private network spanning nodes carries the guest's MTU in the unit: the
+// guest is configured statically, so no DHCP option 26 ever reaches it. With
+// IPv6 too there is still one [Link] section.
+func TestNetworkdUnitMTU(t *testing.T) {
+	got := NetworkdUnit(LinuxNetwork{MAC: "52:54:00:ab:cd:ef", Address: "10.77.0.2", Prefix: 24, Gateway: "10.77.0.1", MTU: 1370})
+	if !strings.Contains(got, "[Link]\nMTUBytes=1370\n") {
+		t.Fatalf("no MTU in:\n%s", got)
+	}
+	both := NetworkdUnit(LinuxNetwork{MAC: "52:54:00:ab:cd:ef", Address: "10.77.0.2", Prefix: 24, MTU: 1370,
+		IPv6Address: "2001:db8::2/64"})
+	if strings.Count(both, "[Link]") != 1 || !strings.Contains(both, "MTUBytes=1370") || !strings.Contains(both, "IPv6LinkLocalAddressGenerationMode=eui64") {
+		t.Fatalf("one [Link] with both settings expected:\n%s", both)
+	}
+	if (LinuxNetwork{MAC: "52:54:00:ab:cd:ef", Address: "10.77.0.2", Prefix: 24, MTU: 100}).Validate() == nil {
+		t.Fatal("an MTU below 576 must be refused")
+	}
+}
+
 // Adding an address must keep the ones the guest has: the primary stays first
 // (and so the source of the guest's own traffic), the new one comes after it.
 func TestNetworkdUnitKeepsEveryAddress(t *testing.T) {

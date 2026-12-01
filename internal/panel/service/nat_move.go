@@ -58,6 +58,9 @@ func planNATMove(ctx context.Context, db *gorm.DB, vmID, dstID string) (*natMove
 	for _, p := range forwarded {
 		taken = append(taken, [2]int{p, p})
 	}
+	if p := overlayPort(ctx, db, dstID); p > 0 {
+		taken = append(taken, [2]int{p, p})
+	}
 	m := &natMove{Block: *b, Address: hostOnlyIP(dst.NATAddress)}
 	// The same ports, when the destination's range holds them and nobody there has them.
 	if b.StartPort >= dst.NATPortStart && b.EndPort() <= dst.NATPortEnd {

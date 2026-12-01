@@ -4381,7 +4381,11 @@ type NetworkInterface struct {
 	DhcpServer bool `protobuf:"varint,16,opt,name=dhcp_server,json=dhcpServer,proto3" json:"dhcp_server,omitempty"`
 	// ipv6_extra are further addresses inside ipv6_prefix the guest holds,
 	// without a prefix length ("ipv6_extra" feature).
-	Ipv6Extra     []string `protobuf:"bytes,17,rep,name=ipv6_extra,json=ipv6Extra,proto3" json:"ipv6_extra,omitempty"`
+	Ipv6Extra []string `protobuf:"bytes,17,rep,name=ipv6_extra,json=ipv6Extra,proto3" json:"ipv6_extra,omitempty"`
+	// mtu, when not 0, is the MTU the guest is told to use on this interface:
+	// DHCP option 26 and the first-boot network config. Set for a private
+	// network that spans nodes, whose frames travel inside a tunnel.
+	Mtu           int32 `protobuf:"varint,18,opt,name=mtu,proto3" json:"mtu,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4533,6 +4537,13 @@ func (x *NetworkInterface) GetIpv6Extra() []string {
 		return x.Ipv6Extra
 	}
 	return nil
+}
+
+func (x *NetworkInterface) GetMtu() int32 {
+	if x != nil {
+		return x.Mtu
+	}
+	return 0
 }
 
 // FirewallRule defines a single firewall rule.
@@ -9709,11 +9720,23 @@ func (x *FloatingIPResponse) GetError() *ErrorResponse {
 // VPCRequest creates or removes a VPC on the node. Create is idempotent, so the
 // panel can re-apply it to restore VPCs after a node reboot.
 type VPCRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VpcId         string                 `protobuf:"bytes,1,opt,name=vpc_id,json=vpcId,proto3" json:"vpc_id,omitempty"` // tenant VPC id; derives the namespace/bridge names
-	Subnet        string                 `protobuf:"bytes,2,opt,name=subnet,proto3" json:"subnet,omitempty"`            // customer-chosen CIDR, e.g. "10.0.0.0/24" (may overlap another tenant's)
-	Gateway       string                 `protobuf:"bytes,3,opt,name=gateway,proto3" json:"gateway,omitempty"`          // gateway address inside subnet, held by the router namespace
-	Create        bool                   `protobuf:"varint,4,opt,name=create,proto3" json:"create,omitempty"`           // true = create/repair, false = remove
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	VpcId   string                 `protobuf:"bytes,1,opt,name=vpc_id,json=vpcId,proto3" json:"vpc_id,omitempty"` // tenant VPC id; derives the namespace/bridge names
+	Subnet  string                 `protobuf:"bytes,2,opt,name=subnet,proto3" json:"subnet,omitempty"`            // customer-chosen CIDR, e.g. "10.0.0.0/24" (may overlap another tenant's)
+	Gateway string                 `protobuf:"bytes,3,opt,name=gateway,proto3" json:"gateway,omitempty"`          // gateway address inside subnet, held by the router namespace
+	Create  bool                   `protobuf:"varint,4,opt,name=create,proto3" json:"create,omitempty"`           // true = create/repair, false = remove
+	// The fields below are set once the VPC has VMs on more than one node.
+	// vni is its VXLAN network id, the same on every node. 0 with no peers
+	// means the VPC is on this node only, and any link here is removed.
+	Vni int32 `protobuf:"varint,5,opt,name=vni,proto3" json:"vni,omitempty"`
+	// gateway_mac is the MAC the gateway answers with on every node, so a VM
+	// that moves keeps a gateway it already knows.
+	GatewayMac string `protobuf:"bytes,6,opt,name=gateway_mac,json=gatewayMac,proto3" json:"gateway_mac,omitempty"`
+	// peers are the overlay addresses of the other nodes that host its VMs.
+	Peers []string `protobuf:"bytes,7,rep,name=peers,proto3" json:"peers,omitempty"`
+	// remote_macs maps the MAC of each VM on another node to that node's
+	// overlay address.
+	RemoteMacs    map[string]string `protobuf:"bytes,8,rep,name=remote_macs,json=remoteMacs,proto3" json:"remote_macs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9776,13 +9799,44 @@ func (x *VPCRequest) GetCreate() bool {
 	return false
 }
 
+func (x *VPCRequest) GetVni() int32 {
+	if x != nil {
+		return x.Vni
+	}
+	return 0
+}
+
+func (x *VPCRequest) GetGatewayMac() string {
+	if x != nil {
+		return x.GatewayMac
+	}
+	return ""
+}
+
+func (x *VPCRequest) GetPeers() []string {
+	if x != nil {
+		return x.Peers
+	}
+	return nil
+}
+
+func (x *VPCRequest) GetRemoteMacs() map[string]string {
+	if x != nil {
+		return x.RemoteMacs
+	}
+	return nil
+}
+
 // VPCResponse reports the result and the bridge guests must attach to.
 type VPCResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Bridge        string                 `protobuf:"bytes,2,opt,name=bridge,proto3" json:"bridge,omitempty"`                              // host bridge for guest NICs (carries NO IP)
-	RouterNetns   string                 `protobuf:"bytes,3,opt,name=router_netns,json=routerNetns,proto3" json:"router_netns,omitempty"` // namespace holding the gateway, for diagnostics
-	Error         *ErrorResponse         `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Success     bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Bridge      string                 `protobuf:"bytes,2,opt,name=bridge,proto3" json:"bridge,omitempty"`                              // host bridge for guest NICs (carries NO IP)
+	RouterNetns string                 `protobuf:"bytes,3,opt,name=router_netns,json=routerNetns,proto3" json:"router_netns,omitempty"` // namespace holding the gateway, for diagnostics
+	Error       *ErrorResponse         `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	// vni is the network id of the link to other nodes now in place here; 0
+	// when there is none. An agent too old to build one never sets it.
+	Vni           int32 `protobuf:"varint,5,opt,name=vni,proto3" json:"vni,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9843,6 +9897,13 @@ func (x *VPCResponse) GetError() *ErrorResponse {
 		return x.Error
 	}
 	return nil
+}
+
+func (x *VPCResponse) GetVni() int32 {
+	if x != nil {
+		return x.Vni
+	}
+	return 0
 }
 
 type SetQuarantineRequest struct {
@@ -14719,6 +14780,423 @@ func (x *RemoveFencedVMResponse) GetKept() []string {
 	return nil
 }
 
+// OverlayPeer is another node of the mesh.
+type OverlayPeer struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// node_id names the peer in logs and answers; the agent does not act on it.
+	NodeId string `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	// public_key is the peer's WireGuard public key (base64).
+	PublicKey string `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// endpoint is where the peer listens: an IPv4 address and UDP port.
+	Endpoint string `protobuf:"bytes,3,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	// address is the peer's overlay address. It is the peer's only allowed
+	// address and gets a /32 route over the interface.
+	Address string `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"`
+	// In status answers only: the last handshake (unix seconds, 0 for never)
+	// and the bytes received from and sent to the peer.
+	LatestHandshake int64 `protobuf:"varint,5,opt,name=latest_handshake,json=latestHandshake,proto3" json:"latest_handshake,omitempty"`
+	RxBytes         int64 `protobuf:"varint,6,opt,name=rx_bytes,json=rxBytes,proto3" json:"rx_bytes,omitempty"`
+	TxBytes         int64 `protobuf:"varint,7,opt,name=tx_bytes,json=txBytes,proto3" json:"tx_bytes,omitempty"`
+	// handshake_age_seconds is how long ago that handshake was by the node's
+	// own clock, so a clock that is off does not make a link look down; -1 for
+	// never.
+	HandshakeAgeSeconds int64 `protobuf:"varint,8,opt,name=handshake_age_seconds,json=handshakeAgeSeconds,proto3" json:"handshake_age_seconds,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *OverlayPeer) Reset() {
+	*x = OverlayPeer{}
+	mi := &file_api_proto_agent_proto_msgTypes[171]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OverlayPeer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OverlayPeer) ProtoMessage() {}
+
+func (x *OverlayPeer) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_agent_proto_msgTypes[171]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OverlayPeer.ProtoReflect.Descriptor instead.
+func (*OverlayPeer) Descriptor() ([]byte, []int) {
+	return file_api_proto_agent_proto_rawDescGZIP(), []int{171}
+}
+
+func (x *OverlayPeer) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *OverlayPeer) GetPublicKey() string {
+	if x != nil {
+		return x.PublicKey
+	}
+	return ""
+}
+
+func (x *OverlayPeer) GetEndpoint() string {
+	if x != nil {
+		return x.Endpoint
+	}
+	return ""
+}
+
+func (x *OverlayPeer) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *OverlayPeer) GetLatestHandshake() int64 {
+	if x != nil {
+		return x.LatestHandshake
+	}
+	return 0
+}
+
+func (x *OverlayPeer) GetRxBytes() int64 {
+	if x != nil {
+		return x.RxBytes
+	}
+	return 0
+}
+
+func (x *OverlayPeer) GetTxBytes() int64 {
+	if x != nil {
+		return x.TxBytes
+	}
+	return 0
+}
+
+func (x *OverlayPeer) GetHandshakeAgeSeconds() int64 {
+	if x != nil {
+		return x.HandshakeAgeSeconds
+	}
+	return 0
+}
+
+type SetOverlayRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// enabled false removes the interface, the firewall rules and the key.
+	Enabled    bool  `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	ListenPort int32 `protobuf:"varint,2,opt,name=listen_port,json=listenPort,proto3" json:"listen_port,omitempty"`
+	// address is this node's overlay address, inside range. The node refuses a
+	// range that overlaps one of its own addresses or routes.
+	Address string `protobuf:"bytes,3,opt,name=address,proto3" json:"address,omitempty"`
+	Range   string `protobuf:"bytes,4,opt,name=range,proto3" json:"range,omitempty"`
+	// peers is the whole list; a peer left out is removed.
+	Peers []*OverlayPeer `protobuf:"bytes,5,rep,name=peers,proto3" json:"peers,omitempty"`
+	// keepalive_seconds between keepalives to each peer; 0 uses 25.
+	KeepaliveSeconds int32 `protobuf:"varint,6,opt,name=keepalive_seconds,json=keepaliveSeconds,proto3" json:"keepalive_seconds,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SetOverlayRequest) Reset() {
+	*x = SetOverlayRequest{}
+	mi := &file_api_proto_agent_proto_msgTypes[172]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetOverlayRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetOverlayRequest) ProtoMessage() {}
+
+func (x *SetOverlayRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_agent_proto_msgTypes[172]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetOverlayRequest.ProtoReflect.Descriptor instead.
+func (*SetOverlayRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_agent_proto_rawDescGZIP(), []int{172}
+}
+
+func (x *SetOverlayRequest) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *SetOverlayRequest) GetListenPort() int32 {
+	if x != nil {
+		return x.ListenPort
+	}
+	return 0
+}
+
+func (x *SetOverlayRequest) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *SetOverlayRequest) GetRange() string {
+	if x != nil {
+		return x.Range
+	}
+	return ""
+}
+
+func (x *SetOverlayRequest) GetPeers() []*OverlayPeer {
+	if x != nil {
+		return x.Peers
+	}
+	return nil
+}
+
+func (x *SetOverlayRequest) GetKeepaliveSeconds() int32 {
+	if x != nil {
+		return x.KeepaliveSeconds
+	}
+	return 0
+}
+
+type SetOverlayResponse struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error   *ErrorResponse         `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	// public_key is this node's WireGuard public key.
+	PublicKey     string `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetOverlayResponse) Reset() {
+	*x = SetOverlayResponse{}
+	mi := &file_api_proto_agent_proto_msgTypes[173]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetOverlayResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetOverlayResponse) ProtoMessage() {}
+
+func (x *SetOverlayResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_agent_proto_msgTypes[173]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetOverlayResponse.ProtoReflect.Descriptor instead.
+func (*SetOverlayResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_agent_proto_rawDescGZIP(), []int{173}
+}
+
+func (x *SetOverlayResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *SetOverlayResponse) GetError() *ErrorResponse {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
+func (x *SetOverlayResponse) GetPublicKey() string {
+	if x != nil {
+		return x.PublicKey
+	}
+	return ""
+}
+
+type GetOverlayStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetOverlayStatusRequest) Reset() {
+	*x = GetOverlayStatusRequest{}
+	mi := &file_api_proto_agent_proto_msgTypes[174]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetOverlayStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetOverlayStatusRequest) ProtoMessage() {}
+
+func (x *GetOverlayStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_agent_proto_msgTypes[174]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetOverlayStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetOverlayStatusRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_agent_proto_rawDescGZIP(), []int{174}
+}
+
+// GetOverlayStatusResponse is the overlay as configured on this node (from
+// the agent's saved state) with what the interface says of each peer.
+type GetOverlayStatusResponse struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Success    bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error      *ErrorResponse         `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Enabled    bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	PublicKey  string                 `protobuf:"bytes,4,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	ListenPort int32                  `protobuf:"varint,5,opt,name=listen_port,json=listenPort,proto3" json:"listen_port,omitempty"`
+	Address    string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"`
+	Range      string                 `protobuf:"bytes,7,opt,name=range,proto3" json:"range,omitempty"`
+	Peers      []*OverlayPeer         `protobuf:"bytes,8,rep,name=peers,proto3" json:"peers,omitempty"`
+	// interface_up is false when the interface is missing or down.
+	InterfaceUp bool `protobuf:"varint,9,opt,name=interface_up,json=interfaceUp,proto3" json:"interface_up,omitempty"`
+	// problem is something wrong on this node, such as a missing tool.
+	Problem       string `protobuf:"bytes,10,opt,name=problem,proto3" json:"problem,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetOverlayStatusResponse) Reset() {
+	*x = GetOverlayStatusResponse{}
+	mi := &file_api_proto_agent_proto_msgTypes[175]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetOverlayStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetOverlayStatusResponse) ProtoMessage() {}
+
+func (x *GetOverlayStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_agent_proto_msgTypes[175]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetOverlayStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetOverlayStatusResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_agent_proto_rawDescGZIP(), []int{175}
+}
+
+func (x *GetOverlayStatusResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *GetOverlayStatusResponse) GetError() *ErrorResponse {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
+func (x *GetOverlayStatusResponse) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *GetOverlayStatusResponse) GetPublicKey() string {
+	if x != nil {
+		return x.PublicKey
+	}
+	return ""
+}
+
+func (x *GetOverlayStatusResponse) GetListenPort() int32 {
+	if x != nil {
+		return x.ListenPort
+	}
+	return 0
+}
+
+func (x *GetOverlayStatusResponse) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *GetOverlayStatusResponse) GetRange() string {
+	if x != nil {
+		return x.Range
+	}
+	return ""
+}
+
+func (x *GetOverlayStatusResponse) GetPeers() []*OverlayPeer {
+	if x != nil {
+		return x.Peers
+	}
+	return nil
+}
+
+func (x *GetOverlayStatusResponse) GetInterfaceUp() bool {
+	if x != nil {
+		return x.InterfaceUp
+	}
+	return false
+}
+
+func (x *GetOverlayStatusResponse) GetProblem() string {
+	if x != nil {
+		return x.Problem
+	}
+	return ""
+}
+
 var File_api_proto_agent_proto protoreflect.FileDescriptor
 
 const file_api_proto_agent_proto_rawDesc = "" +
@@ -15038,7 +15516,7 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\rinternal_port\x18\x02 \x01(\x05R\finternalPort\x12\x1a\n" +
 	"\bprotocol\x18\x03 \x01(\tR\bprotocol\x12\x1f\n" +
 	"\vsource_cidr\x18\x04 \x01(\tR\n" +
-	"sourceCidr\"\x99\x04\n" +
+	"sourceCidr\"\xab\x04\n" +
 	"\x10NetworkInterface\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12/\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x1b.agent.NetworkInterfaceTypeR\x04type\x12\x1f\n" +
@@ -15063,7 +15541,8 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\vdhcp_server\x18\x10 \x01(\bR\n" +
 	"dhcpServer\x12\x1d\n" +
 	"\n" +
-	"ipv6_extra\x18\x11 \x03(\tR\tipv6Extra\"\xec\x02\n" +
+	"ipv6_extra\x18\x11 \x03(\tR\tipv6Extra\x12\x10\n" +
+	"\x03mtu\x18\x12 \x01(\x05R\x03mtu\"\xec\x02\n" +
 	"\fFirewallRule\x126\n" +
 	"\tdirection\x18\x01 \x01(\x0e2\x18.agent.FirewallDirectionR\tdirection\x12-\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x15.agent.FirewallActionR\x06action\x12\x1a\n" +
@@ -15511,18 +15990,28 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\agateway\x18\b \x01(\tR\agateway\"Z\n" +
 	"\x12FloatingIPResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12*\n" +
-	"\x05error\x18\x02 \x01(\v2\x14.agent.ErrorResponseR\x05error\"m\n" +
+	"\x05error\x18\x02 \x01(\v2\x14.agent.ErrorResponseR\x05error\"\xb9\x02\n" +
 	"\n" +
 	"VPCRequest\x12\x15\n" +
 	"\x06vpc_id\x18\x01 \x01(\tR\x05vpcId\x12\x16\n" +
 	"\x06subnet\x18\x02 \x01(\tR\x06subnet\x12\x18\n" +
 	"\agateway\x18\x03 \x01(\tR\agateway\x12\x16\n" +
-	"\x06create\x18\x04 \x01(\bR\x06create\"\x8e\x01\n" +
+	"\x06create\x18\x04 \x01(\bR\x06create\x12\x10\n" +
+	"\x03vni\x18\x05 \x01(\x05R\x03vni\x12\x1f\n" +
+	"\vgateway_mac\x18\x06 \x01(\tR\n" +
+	"gatewayMac\x12\x14\n" +
+	"\x05peers\x18\a \x03(\tR\x05peers\x12B\n" +
+	"\vremote_macs\x18\b \x03(\v2!.agent.VPCRequest.RemoteMacsEntryR\n" +
+	"remoteMacs\x1a=\n" +
+	"\x0fRemoteMacsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa0\x01\n" +
 	"\vVPCResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
 	"\x06bridge\x18\x02 \x01(\tR\x06bridge\x12!\n" +
 	"\frouter_netns\x18\x03 \x01(\tR\vrouterNetns\x12*\n" +
-	"\x05error\x18\x04 \x01(\v2\x14.agent.ErrorResponseR\x05error\"b\n" +
+	"\x05error\x18\x04 \x01(\v2\x14.agent.ErrorResponseR\x05error\x12\x10\n" +
+	"\x03vni\x18\x05 \x01(\x05R\x03vni\"b\n" +
 	"\x14SetQuarantineRequest\x12\x10\n" +
 	"\x03mac\x18\x01 \x01(\tR\x03mac\x12 \n" +
 	"\vquarantined\x18\x02 \x01(\bR\vquarantined\x12\x16\n" +
@@ -15916,7 +16405,45 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12*\n" +
 	"\x05error\x18\x02 \x01(\v2\x14.agent.ErrorResponseR\x05error\x12\x18\n" +
 	"\aremoved\x18\x03 \x03(\tR\aremoved\x12\x12\n" +
-	"\x04kept\x18\x04 \x03(\tR\x04kept*\xa8\x04\n" +
+	"\x04kept\x18\x04 \x03(\tR\x04kept\"\x90\x02\n" +
+	"\vOverlayPeer\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x02 \x01(\tR\tpublicKey\x12\x1a\n" +
+	"\bendpoint\x18\x03 \x01(\tR\bendpoint\x12\x18\n" +
+	"\aaddress\x18\x04 \x01(\tR\aaddress\x12)\n" +
+	"\x10latest_handshake\x18\x05 \x01(\x03R\x0flatestHandshake\x12\x19\n" +
+	"\brx_bytes\x18\x06 \x01(\x03R\arxBytes\x12\x19\n" +
+	"\btx_bytes\x18\a \x01(\x03R\atxBytes\x122\n" +
+	"\x15handshake_age_seconds\x18\b \x01(\x03R\x13handshakeAgeSeconds\"\xd5\x01\n" +
+	"\x11SetOverlayRequest\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
+	"\vlisten_port\x18\x02 \x01(\x05R\n" +
+	"listenPort\x12\x18\n" +
+	"\aaddress\x18\x03 \x01(\tR\aaddress\x12\x14\n" +
+	"\x05range\x18\x04 \x01(\tR\x05range\x12(\n" +
+	"\x05peers\x18\x05 \x03(\v2\x12.agent.OverlayPeerR\x05peers\x12+\n" +
+	"\x11keepalive_seconds\x18\x06 \x01(\x05R\x10keepaliveSeconds\"y\n" +
+	"\x12SetOverlayResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12*\n" +
+	"\x05error\x18\x02 \x01(\v2\x14.agent.ErrorResponseR\x05error\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x03 \x01(\tR\tpublicKey\"\x19\n" +
+	"\x17GetOverlayStatusRequest\"\xd1\x02\n" +
+	"\x18GetOverlayStatusResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12*\n" +
+	"\x05error\x18\x02 \x01(\v2\x14.agent.ErrorResponseR\x05error\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x04 \x01(\tR\tpublicKey\x12\x1f\n" +
+	"\vlisten_port\x18\x05 \x01(\x05R\n" +
+	"listenPort\x12\x18\n" +
+	"\aaddress\x18\x06 \x01(\tR\aaddress\x12\x14\n" +
+	"\x05range\x18\a \x01(\tR\x05range\x12(\n" +
+	"\x05peers\x18\b \x03(\v2\x12.agent.OverlayPeerR\x05peers\x12!\n" +
+	"\finterface_up\x18\t \x01(\bR\vinterfaceUp\x12\x18\n" +
+	"\aproblem\x18\n" +
+	" \x01(\tR\aproblem*\xa8\x04\n" +
 	"\rVMCommandType\x12\x1f\n" +
 	"\x1bVM_COMMAND_TYPE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16VM_COMMAND_TYPE_CREATE\x10\x01\x12\x19\n" +
@@ -16015,7 +16542,7 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\x0fNIC_ACTION_LIST\x10\x01\x12\x15\n" +
 	"\x11NIC_ACTION_ATTACH\x10\x02\x12\x15\n" +
 	"\x11NIC_ACTION_DETACH\x10\x03\x12\x16\n" +
-	"\x12NIC_ACTION_SET_MAC\x10\x042\xa0#\n" +
+	"\x12NIC_ACTION_SET_MAC\x10\x042\xb8$\n" +
 	"\tNodeAgent\x12G\n" +
 	"\fRegisterNode\x12\x1a.agent.RegisterNodeRequest\x1a\x1b.agent.RegisterNodeResponse\x12B\n" +
 	"\tHeartbeat\x12\x17.agent.HeartbeatRequest\x1a\x18.agent.HeartbeatResponse(\x010\x01\x12E\n" +
@@ -16076,7 +16603,10 @@ const file_api_proto_agent_proto_rawDesc = "" +
 	"\x0fSharedPoolToken\x12\x1d.agent.SharedPoolTokenRequest\x1a\x1e.agent.SharedPoolTokenResponse\x12M\n" +
 	"\x0eSetCephCluster\x12\x1c.agent.SetCephClusterRequest\x1a\x1d.agent.SetCephClusterResponse\x12A\n" +
 	"\n" +
-	"CephStatus\x12\x18.agent.CephStatusRequest\x1a\x19.agent.CephStatusResponse\x12G\n" +
+	"CephStatus\x12\x18.agent.CephStatusRequest\x1a\x19.agent.CephStatusResponse\x12A\n" +
+	"\n" +
+	"SetOverlay\x12\x18.agent.SetOverlayRequest\x1a\x19.agent.SetOverlayResponse\x12S\n" +
+	"\x10GetOverlayStatus\x12\x1e.agent.GetOverlayStatusRequest\x1a\x1f.agent.GetOverlayStatusResponse\x12G\n" +
 	"\fSetFencedVMs\x12\x1a.agent.SetFencedVMsRequest\x1a\x1b.agent.SetFencedVMsResponse\x12M\n" +
 	"\x0eRemoveFencedVM\x12\x1c.agent.RemoveFencedVMRequest\x1a\x1d.agent.RemoveFencedVMResponse\x128\n" +
 	"\bPutImage\x12\x11.agent.ImageChunk\x1a\x17.agent.PutImageResponse(\x01\x12G\n" +
@@ -16096,7 +16626,7 @@ func file_api_proto_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_api_proto_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
-var file_api_proto_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 176)
+var file_api_proto_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 182)
 var file_api_proto_agent_proto_goTypes = []any{
 	(VMCommandType)(0),                     // 0: agent.VMCommandType
 	(DiskStorageDisposition)(0),            // 1: agent.DiskStorageDisposition
@@ -16281,26 +16811,32 @@ var file_api_proto_agent_proto_goTypes = []any{
 	(*SetFencedVMsResponse)(nil),           // 180: agent.SetFencedVMsResponse
 	(*RemoveFencedVMRequest)(nil),          // 181: agent.RemoveFencedVMRequest
 	(*RemoveFencedVMResponse)(nil),         // 182: agent.RemoveFencedVMResponse
-	nil,                                    // 183: agent.RegisterNodeRequest.LabelsEntry
-	nil,                                    // 184: agent.VMConfig.MetadataEntry
-	nil,                                    // 185: agent.ErrorResponse.DetailsEntry
-	nil,                                    // 186: agent.GetNodeInfoResponse.AgentSettingsEntry
-	nil,                                    // 187: agent.PrepareMigrationTargetResponse.PathsEntry
-	(*durationpb.Duration)(nil),            // 188: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),          // 189: google.protobuf.Timestamp
+	(*OverlayPeer)(nil),                    // 183: agent.OverlayPeer
+	(*SetOverlayRequest)(nil),              // 184: agent.SetOverlayRequest
+	(*SetOverlayResponse)(nil),             // 185: agent.SetOverlayResponse
+	(*GetOverlayStatusRequest)(nil),        // 186: agent.GetOverlayStatusRequest
+	(*GetOverlayStatusResponse)(nil),       // 187: agent.GetOverlayStatusResponse
+	nil,                                    // 188: agent.RegisterNodeRequest.LabelsEntry
+	nil,                                    // 189: agent.VMConfig.MetadataEntry
+	nil,                                    // 190: agent.ErrorResponse.DetailsEntry
+	nil,                                    // 191: agent.GetNodeInfoResponse.AgentSettingsEntry
+	nil,                                    // 192: agent.VPCRequest.RemoteMacsEntry
+	nil,                                    // 193: agent.PrepareMigrationTargetResponse.PathsEntry
+	(*durationpb.Duration)(nil),            // 194: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),          // 195: google.protobuf.Timestamp
 }
 var file_api_proto_agent_proto_depIdxs = []int32{
 	22,  // 0: agent.RegisterNodeRequest.total_resources:type_name -> agent.VMResources
-	183, // 1: agent.RegisterNodeRequest.labels:type_name -> agent.RegisterNodeRequest.LabelsEntry
-	188, // 2: agent.RegisterNodeResponse.refresh_interval:type_name -> google.protobuf.Duration
-	188, // 3: agent.RegisterNodeResponse.metrics_interval:type_name -> google.protobuf.Duration
-	189, // 4: agent.HeartbeatRequest.timestamp:type_name -> google.protobuf.Timestamp
+	188, // 1: agent.RegisterNodeRequest.labels:type_name -> agent.RegisterNodeRequest.LabelsEntry
+	194, // 2: agent.RegisterNodeResponse.refresh_interval:type_name -> google.protobuf.Duration
+	194, // 3: agent.RegisterNodeResponse.metrics_interval:type_name -> google.protobuf.Duration
+	195, // 4: agent.HeartbeatRequest.timestamp:type_name -> google.protobuf.Timestamp
 	22,  // 5: agent.HeartbeatRequest.available_resources:type_name -> agent.VMResources
 	21,  // 6: agent.HeartbeatRequest.system_load:type_name -> agent.SystemLoad
 	19,  // 7: agent.HeartbeatRequest.vm_bandwidth_usage:type_name -> agent.VMBandwidthReport
 	16,  // 8: agent.SetNullRouteResponse.null_routes:type_name -> agent.NullRoute
 	60,  // 9: agent.SetNullRouteResponse.error:type_name -> agent.ErrorResponse
-	189, // 10: agent.HeartbeatResponse.timestamp:type_name -> google.protobuf.Timestamp
+	195, // 10: agent.HeartbeatResponse.timestamp:type_name -> google.protobuf.Timestamp
 	23,  // 11: agent.VMResources.limits:type_name -> agent.VMLimits
 	23,  // 12: agent.SetVMLimitsRequest.limits:type_name -> agent.VMLimits
 	25,  // 13: agent.SetVMHardwareRequest.hardware:type_name -> agent.VMHardware
@@ -16320,16 +16856,16 @@ var file_api_proto_agent_proto_depIdxs = []int32{
 	22,  // 27: agent.VMConfig.resources:type_name -> agent.VMResources
 	48,  // 28: agent.VMConfig.network_config:type_name -> agent.VMNetworkConfig
 	56,  // 29: agent.VMConfig.storage_config:type_name -> agent.StorageConfig
-	184, // 30: agent.VMConfig.metadata:type_name -> agent.VMConfig.MetadataEntry
+	189, // 30: agent.VMConfig.metadata:type_name -> agent.VMConfig.MetadataEntry
 	68,  // 31: agent.VMConfig.restore_disks:type_name -> agent.BackupDiskFile
 	69,  // 32: agent.VMConfig.restore_layers:type_name -> agent.BackupLayer
 	25,  // 33: agent.VMConfig.hardware:type_name -> agent.VMHardware
 	2,   // 34: agent.VMStatusResponse.state:type_name -> agent.VMState
 	37,  // 35: agent.VMStatusResponse.current_resources:type_name -> agent.VMResourceUsage
-	189, // 36: agent.VMStatusResponse.last_state_change:type_name -> google.protobuf.Timestamp
+	195, // 36: agent.VMStatusResponse.last_state_change:type_name -> google.protobuf.Timestamp
 	22,  // 37: agent.VMStatusResponse.configured_resources:type_name -> agent.VMResources
 	3,   // 38: agent.VMMetricsRequest.metric_types:type_name -> agent.MetricType
-	189, // 39: agent.VMMetricsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	195, // 39: agent.VMMetricsResponse.timestamp:type_name -> google.protobuf.Timestamp
 	40,  // 40: agent.VMMetricsResponse.cpu:type_name -> agent.CPUMetrics
 	41,  // 41: agent.VMMetricsResponse.memory:type_name -> agent.MemoryMetrics
 	42,  // 42: agent.VMMetricsResponse.disk:type_name -> agent.DiskMetrics
@@ -16340,7 +16876,7 @@ var file_api_proto_agent_proto_depIdxs = []int32{
 	47,  // 47: agent.SnapshotResponse.snapshot:type_name -> agent.SnapshotInfo
 	47,  // 48: agent.SnapshotResponse.snapshots:type_name -> agent.SnapshotInfo
 	60,  // 49: agent.SnapshotResponse.error:type_name -> agent.ErrorResponse
-	189, // 50: agent.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
+	195, // 50: agent.SnapshotInfo.created_at:type_name -> google.protobuf.Timestamp
 	2,   // 51: agent.SnapshotInfo.vm_state:type_name -> agent.VMState
 	51,  // 52: agent.VMNetworkConfig.interfaces:type_name -> agent.NetworkInterface
 	52,  // 53: agent.VMNetworkConfig.firewall_rules:type_name -> agent.FirewallRule
@@ -16357,13 +16893,13 @@ var file_api_proto_agent_proto_depIdxs = []int32{
 	57,  // 64: agent.StorageConfig.additional_volumes:type_name -> agent.DiskConfig
 	8,   // 65: agent.DiskConfig.format:type_name -> agent.DiskFormat
 	9,   // 66: agent.DiskConfig.backend:type_name -> agent.StorageBackend
-	189, // 67: agent.VNCProxyResponse.expires_at:type_name -> google.protobuf.Timestamp
+	195, // 67: agent.VNCProxyResponse.expires_at:type_name -> google.protobuf.Timestamp
 	60,  // 68: agent.VNCProxyResponse.error:type_name -> agent.ErrorResponse
 	10,  // 69: agent.ErrorResponse.code:type_name -> agent.ErrorCode
-	185, // 70: agent.ErrorResponse.details:type_name -> agent.ErrorResponse.DetailsEntry
+	190, // 70: agent.ErrorResponse.details:type_name -> agent.ErrorResponse.DetailsEntry
 	63,  // 71: agent.GetNodeInfoResponse.os_info:type_name -> agent.OSInfo
 	64,  // 72: agent.GetNodeInfoResponse.cpu_info:type_name -> agent.CPUInfo
-	186, // 73: agent.GetNodeInfoResponse.agent_settings:type_name -> agent.GetNodeInfoResponse.AgentSettingsEntry
+	191, // 73: agent.GetNodeInfoResponse.agent_settings:type_name -> agent.GetNodeInfoResponse.AgentSettingsEntry
 	60,  // 74: agent.GetNodeInfoResponse.error:type_name -> agent.ErrorResponse
 	60,  // 75: agent.DiskImportResponse.error:type_name -> agent.ErrorResponse
 	72,  // 76: agent.BackupDiskRequest.object_store:type_name -> agent.ObjectStore
@@ -16405,178 +16941,187 @@ var file_api_proto_agent_proto_depIdxs = []int32{
 	108, // 112: agent.ScannedVM.disks:type_name -> agent.ScannedDisk
 	109, // 113: agent.ScannedVM.networks:type_name -> agent.ScannedNetwork
 	60,  // 114: agent.FloatingIPResponse.error:type_name -> agent.ErrorResponse
-	60,  // 115: agent.VPCResponse.error:type_name -> agent.ErrorResponse
-	189, // 116: agent.ExportProgress.started_at:type_name -> google.protobuf.Timestamp
-	118, // 117: agent.GetExportProgressResponse.exports:type_name -> agent.ExportProgress
-	60,  // 118: agent.GetExportProgressResponse.error:type_name -> agent.ErrorResponse
-	60,  // 119: agent.SetConsoleAccessResponse.error:type_name -> agent.ErrorResponse
-	60,  // 120: agent.SetQuarantineResponse.error:type_name -> agent.ErrorResponse
-	60,  // 121: agent.AgentUpdateResponse.error:type_name -> agent.ErrorResponse
-	127, // 122: agent.PreflightResponse.checks:type_name -> agent.PreflightCheck
-	60,  // 123: agent.PreflightResponse.error:type_name -> agent.ErrorResponse
-	60,  // 124: agent.GetMigrationInfoResponse.error:type_name -> agent.ErrorResponse
-	131, // 125: agent.GetMigrationInfoResponse.disks:type_name -> agent.MigrationDiskInfo
-	133, // 126: agent.SetMigrationPeersRequest.peers:type_name -> agent.MigrationPeer
-	60,  // 127: agent.SetMigrationPeersResponse.error:type_name -> agent.ErrorResponse
-	136, // 128: agent.PrepareMigrationTargetRequest.disks:type_name -> agent.MigrationTargetDisk
-	60,  // 129: agent.PrepareMigrationTargetResponse.error:type_name -> agent.ErrorResponse
-	187, // 130: agent.PrepareMigrationTargetResponse.paths:type_name -> agent.PrepareMigrationTargetResponse.PathsEntry
-	129, // 131: agent.PullMigratedVMRequest.disks:type_name -> agent.MigrationDiskMap
-	60,  // 132: agent.PullMigratedVMResponse.error:type_name -> agent.ErrorResponse
-	60,  // 133: agent.AbortMigrationResponse.error:type_name -> agent.ErrorResponse
-	60,  // 134: agent.FinishMigrationTargetResponse.error:type_name -> agent.ErrorResponse
-	31,  // 135: agent.FinishMigrationSourceRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 136: agent.FinishMigrationSourceResponse.error:type_name -> agent.ErrorResponse
-	31,  // 137: agent.ResizeVMDiskRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 138: agent.ResizeVMDiskResponse.error:type_name -> agent.ErrorResponse
-	31,  // 139: agent.MoveVMDiskRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 140: agent.MoveVMDiskResponse.error:type_name -> agent.ErrorResponse
-	31,  // 141: agent.ListOrphanDisksRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 142: agent.ListOrphanDisksResponse.error:type_name -> agent.ErrorResponse
-	154, // 143: agent.ListOrphanDisksResponse.disks:type_name -> agent.OrphanDisk
-	31,  // 144: agent.DeleteOrphanDiskRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 145: agent.DeleteOrphanDiskResponse.error:type_name -> agent.ErrorResponse
-	60,  // 146: agent.PutImageResponse.error:type_name -> agent.ErrorResponse
-	11,  // 147: agent.ConfigureNICRequest.action:type_name -> agent.NICAction
-	60,  // 148: agent.ConfigureNICResponse.error:type_name -> agent.ErrorResponse
-	161, // 149: agent.ConfigureNICResponse.nics:type_name -> agent.VMNIC
-	163, // 150: agent.SetVLANBridgesRequest.bridges:type_name -> agent.VLANBridge
-	60,  // 151: agent.SetVLANBridgesResponse.error:type_name -> agent.ErrorResponse
-	165, // 152: agent.SetVLANBridgesResponse.bridges:type_name -> agent.VLANBridgeStatus
-	60,  // 153: agent.SetSharedPoolResponse.error:type_name -> agent.ErrorResponse
-	60,  // 154: agent.SharedPoolTokenResponse.error:type_name -> agent.ErrorResponse
-	60,  // 155: agent.SetCephClusterResponse.error:type_name -> agent.ErrorResponse
-	173, // 156: agent.CephStatusRequest.pools:type_name -> agent.CephRBDPool
-	60,  // 157: agent.CephStatusResponse.error:type_name -> agent.ErrorResponse
-	175, // 158: agent.CephStatusResponse.pools:type_name -> agent.CephPoolStatus
-	179, // 159: agent.FencedVM.disks:type_name -> agent.FencedDisk
-	60,  // 160: agent.SetFencedVMsResponse.error:type_name -> agent.ErrorResponse
-	178, // 161: agent.SetFencedVMsResponse.vms:type_name -> agent.FencedVM
-	31,  // 162: agent.RemoveFencedVMRequest.lvm_pools:type_name -> agent.LVMPool
-	60,  // 163: agent.RemoveFencedVMResponse.error:type_name -> agent.ErrorResponse
-	12,  // 164: agent.NodeAgent.RegisterNode:input_type -> agent.RegisterNodeRequest
-	14,  // 165: agent.NodeAgent.Heartbeat:input_type -> agent.HeartbeatRequest
-	29,  // 166: agent.NodeAgent.ExecuteVMCommand:input_type -> agent.VMCommandRequest
-	35,  // 167: agent.NodeAgent.GetVMStatus:input_type -> agent.VMStatusRequest
-	38,  // 168: agent.NodeAgent.StreamVMMetrics:input_type -> agent.VMMetricsRequest
-	45,  // 169: agent.NodeAgent.CreateSnapshot:input_type -> agent.SnapshotRequest
-	54,  // 170: agent.NodeAgent.ApplyNetworkConfig:input_type -> agent.NetworkConfigRequest
-	58,  // 171: agent.NodeAgent.StartVNCProxy:input_type -> agent.VNCProxyRequest
-	61,  // 172: agent.NodeAgent.GetNodeInfo:input_type -> agent.GetNodeInfoRequest
-	65,  // 173: agent.NodeAgent.ImportDisk:input_type -> agent.DiskImportRequest
-	67,  // 174: agent.NodeAgent.BackupDisk:input_type -> agent.BackupDiskRequest
-	71,  // 175: agent.NodeAgent.RestoreDisk:input_type -> agent.RestoreDiskRequest
-	77,  // 176: agent.NodeAgent.TestObjectStore:input_type -> agent.TestObjectStoreRequest
-	75,  // 177: agent.NodeAgent.DeleteBackupFiles:input_type -> agent.DeleteBackupFilesRequest
-	101, // 178: agent.NodeAgent.GetLiveMetrics:input_type -> agent.GetLiveMetricsRequest
-	105, // 179: agent.NodeAgent.ScanVMs:input_type -> agent.ScanVMsRequest
-	80,  // 180: agent.NodeAgent.CreateStorageVolume:input_type -> agent.CreateStorageVolumeRequest
-	82,  // 181: agent.NodeAgent.DeleteStorageVolume:input_type -> agent.DeleteStorageVolumeRequest
-	96,  // 182: agent.NodeAgent.GetStorageReport:input_type -> agent.GetStorageReportRequest
-	92,  // 183: agent.NodeAgent.MigrateVM:input_type -> agent.MigrateVMRequest
-	94,  // 184: agent.NodeAgent.SyncTemplate:input_type -> agent.SyncTemplateRequest
-	84,  // 185: agent.NodeAgent.AttachDisk:input_type -> agent.AttachDiskRequest
-	86,  // 186: agent.NodeAgent.DetachDisk:input_type -> agent.DetachDiskRequest
-	88,  // 187: agent.NodeAgent.DefineNetwork:input_type -> agent.DefineNetworkRequest
-	90,  // 188: agent.NodeAgent.UndefineNetwork:input_type -> agent.UndefineNetworkRequest
-	110, // 189: agent.NodeAgent.ProbeIPs:input_type -> agent.ProbeIPsRequest
-	112, // 190: agent.NodeAgent.ConfigureFloatingIP:input_type -> agent.FloatingIPRequest
-	114, // 191: agent.NodeAgent.ConfigureVPC:input_type -> agent.VPCRequest
-	116, // 192: agent.NodeAgent.SetQuarantine:input_type -> agent.SetQuarantineRequest
-	120, // 193: agent.NodeAgent.SetConsoleAccess:input_type -> agent.SetConsoleAccessRequest
-	121, // 194: agent.NodeAgent.ConsoleStream:input_type -> agent.ConsoleData
-	117, // 195: agent.NodeAgent.GetExportProgress:input_type -> agent.GetExportProgressRequest
-	103, // 196: agent.NodeAgent.GetGuestConnections:input_type -> agent.GetGuestConnectionsRequest
-	17,  // 197: agent.NodeAgent.SetNullRoute:input_type -> agent.SetNullRouteRequest
-	124, // 198: agent.NodeAgent.UpdateAgent:input_type -> agent.AgentUpdateChunk
-	24,  // 199: agent.NodeAgent.SetVMLimits:input_type -> agent.SetVMLimitsRequest
-	26,  // 200: agent.NodeAgent.SetVMHardware:input_type -> agent.SetVMHardwareRequest
-	126, // 201: agent.NodeAgent.GetPreflight:input_type -> agent.PreflightRequest
-	130, // 202: agent.NodeAgent.GetMigrationInfo:input_type -> agent.GetMigrationInfoRequest
-	134, // 203: agent.NodeAgent.SetMigrationPeers:input_type -> agent.SetMigrationPeersRequest
-	137, // 204: agent.NodeAgent.PrepareMigrationTarget:input_type -> agent.PrepareMigrationTargetRequest
-	139, // 205: agent.NodeAgent.PullMigratedVM:input_type -> agent.PullMigratedVMRequest
-	141, // 206: agent.NodeAgent.GetMigrationProgress:input_type -> agent.GetMigrationProgressRequest
-	143, // 207: agent.NodeAgent.AbortMigration:input_type -> agent.AbortMigrationRequest
-	145, // 208: agent.NodeAgent.FinishMigrationTarget:input_type -> agent.FinishMigrationTargetRequest
-	147, // 209: agent.NodeAgent.FinishMigrationSource:input_type -> agent.FinishMigrationSourceRequest
-	149, // 210: agent.NodeAgent.ResizeVMDisk:input_type -> agent.ResizeVMDiskRequest
-	151, // 211: agent.NodeAgent.MoveVMDisk:input_type -> agent.MoveVMDiskRequest
-	153, // 212: agent.NodeAgent.ListOrphanDisks:input_type -> agent.ListOrphanDisksRequest
-	156, // 213: agent.NodeAgent.DeleteOrphanDisk:input_type -> agent.DeleteOrphanDiskRequest
-	167, // 214: agent.NodeAgent.SetSharedPool:input_type -> agent.SetSharedPoolRequest
-	169, // 215: agent.NodeAgent.SharedPoolToken:input_type -> agent.SharedPoolTokenRequest
-	171, // 216: agent.NodeAgent.SetCephCluster:input_type -> agent.SetCephClusterRequest
-	174, // 217: agent.NodeAgent.CephStatus:input_type -> agent.CephStatusRequest
-	177, // 218: agent.NodeAgent.SetFencedVMs:input_type -> agent.SetFencedVMsRequest
-	181, // 219: agent.NodeAgent.RemoveFencedVM:input_type -> agent.RemoveFencedVMRequest
-	158, // 220: agent.NodeAgent.PutImage:input_type -> agent.ImageChunk
-	160, // 221: agent.NodeAgent.ConfigureNIC:input_type -> agent.ConfigureNICRequest
-	164, // 222: agent.NodeAgent.SetVLANBridges:input_type -> agent.SetVLANBridgesRequest
-	13,  // 223: agent.NodeAgent.RegisterNode:output_type -> agent.RegisterNodeResponse
-	20,  // 224: agent.NodeAgent.Heartbeat:output_type -> agent.HeartbeatResponse
-	33,  // 225: agent.NodeAgent.ExecuteVMCommand:output_type -> agent.VMCommandResponse
-	36,  // 226: agent.NodeAgent.GetVMStatus:output_type -> agent.VMStatusResponse
-	39,  // 227: agent.NodeAgent.StreamVMMetrics:output_type -> agent.VMMetricsResponse
-	46,  // 228: agent.NodeAgent.CreateSnapshot:output_type -> agent.SnapshotResponse
-	55,  // 229: agent.NodeAgent.ApplyNetworkConfig:output_type -> agent.NetworkConfigResponse
-	59,  // 230: agent.NodeAgent.StartVNCProxy:output_type -> agent.VNCProxyResponse
-	62,  // 231: agent.NodeAgent.GetNodeInfo:output_type -> agent.GetNodeInfoResponse
-	66,  // 232: agent.NodeAgent.ImportDisk:output_type -> agent.DiskImportResponse
-	70,  // 233: agent.NodeAgent.BackupDisk:output_type -> agent.BackupDiskResponse
-	79,  // 234: agent.NodeAgent.RestoreDisk:output_type -> agent.RestoreDiskResponse
-	78,  // 235: agent.NodeAgent.TestObjectStore:output_type -> agent.TestObjectStoreResponse
-	76,  // 236: agent.NodeAgent.DeleteBackupFiles:output_type -> agent.DeleteBackupFilesResponse
-	102, // 237: agent.NodeAgent.GetLiveMetrics:output_type -> agent.GetLiveMetricsResponse
-	106, // 238: agent.NodeAgent.ScanVMs:output_type -> agent.ScanVMsResponse
-	81,  // 239: agent.NodeAgent.CreateStorageVolume:output_type -> agent.CreateStorageVolumeResponse
-	83,  // 240: agent.NodeAgent.DeleteStorageVolume:output_type -> agent.DeleteStorageVolumeResponse
-	100, // 241: agent.NodeAgent.GetStorageReport:output_type -> agent.GetStorageReportResponse
-	93,  // 242: agent.NodeAgent.MigrateVM:output_type -> agent.MigrateVMResponse
-	95,  // 243: agent.NodeAgent.SyncTemplate:output_type -> agent.SyncTemplateResponse
-	85,  // 244: agent.NodeAgent.AttachDisk:output_type -> agent.AttachDiskResponse
-	87,  // 245: agent.NodeAgent.DetachDisk:output_type -> agent.DetachDiskResponse
-	89,  // 246: agent.NodeAgent.DefineNetwork:output_type -> agent.DefineNetworkResponse
-	91,  // 247: agent.NodeAgent.UndefineNetwork:output_type -> agent.UndefineNetworkResponse
-	111, // 248: agent.NodeAgent.ProbeIPs:output_type -> agent.ProbeIPsResponse
-	113, // 249: agent.NodeAgent.ConfigureFloatingIP:output_type -> agent.FloatingIPResponse
-	115, // 250: agent.NodeAgent.ConfigureVPC:output_type -> agent.VPCResponse
-	123, // 251: agent.NodeAgent.SetQuarantine:output_type -> agent.SetQuarantineResponse
-	122, // 252: agent.NodeAgent.SetConsoleAccess:output_type -> agent.SetConsoleAccessResponse
-	121, // 253: agent.NodeAgent.ConsoleStream:output_type -> agent.ConsoleData
-	119, // 254: agent.NodeAgent.GetExportProgress:output_type -> agent.GetExportProgressResponse
-	104, // 255: agent.NodeAgent.GetGuestConnections:output_type -> agent.GetGuestConnectionsResponse
-	18,  // 256: agent.NodeAgent.SetNullRoute:output_type -> agent.SetNullRouteResponse
-	125, // 257: agent.NodeAgent.UpdateAgent:output_type -> agent.AgentUpdateResponse
-	28,  // 258: agent.NodeAgent.SetVMLimits:output_type -> agent.SetVMLimitsResponse
-	27,  // 259: agent.NodeAgent.SetVMHardware:output_type -> agent.SetVMHardwareResponse
-	128, // 260: agent.NodeAgent.GetPreflight:output_type -> agent.PreflightResponse
-	132, // 261: agent.NodeAgent.GetMigrationInfo:output_type -> agent.GetMigrationInfoResponse
-	135, // 262: agent.NodeAgent.SetMigrationPeers:output_type -> agent.SetMigrationPeersResponse
-	138, // 263: agent.NodeAgent.PrepareMigrationTarget:output_type -> agent.PrepareMigrationTargetResponse
-	140, // 264: agent.NodeAgent.PullMigratedVM:output_type -> agent.PullMigratedVMResponse
-	142, // 265: agent.NodeAgent.GetMigrationProgress:output_type -> agent.GetMigrationProgressResponse
-	144, // 266: agent.NodeAgent.AbortMigration:output_type -> agent.AbortMigrationResponse
-	146, // 267: agent.NodeAgent.FinishMigrationTarget:output_type -> agent.FinishMigrationTargetResponse
-	148, // 268: agent.NodeAgent.FinishMigrationSource:output_type -> agent.FinishMigrationSourceResponse
-	150, // 269: agent.NodeAgent.ResizeVMDisk:output_type -> agent.ResizeVMDiskResponse
-	152, // 270: agent.NodeAgent.MoveVMDisk:output_type -> agent.MoveVMDiskResponse
-	155, // 271: agent.NodeAgent.ListOrphanDisks:output_type -> agent.ListOrphanDisksResponse
-	157, // 272: agent.NodeAgent.DeleteOrphanDisk:output_type -> agent.DeleteOrphanDiskResponse
-	168, // 273: agent.NodeAgent.SetSharedPool:output_type -> agent.SetSharedPoolResponse
-	170, // 274: agent.NodeAgent.SharedPoolToken:output_type -> agent.SharedPoolTokenResponse
-	172, // 275: agent.NodeAgent.SetCephCluster:output_type -> agent.SetCephClusterResponse
-	176, // 276: agent.NodeAgent.CephStatus:output_type -> agent.CephStatusResponse
-	180, // 277: agent.NodeAgent.SetFencedVMs:output_type -> agent.SetFencedVMsResponse
-	182, // 278: agent.NodeAgent.RemoveFencedVM:output_type -> agent.RemoveFencedVMResponse
-	159, // 279: agent.NodeAgent.PutImage:output_type -> agent.PutImageResponse
-	162, // 280: agent.NodeAgent.ConfigureNIC:output_type -> agent.ConfigureNICResponse
-	166, // 281: agent.NodeAgent.SetVLANBridges:output_type -> agent.SetVLANBridgesResponse
-	223, // [223:282] is the sub-list for method output_type
-	164, // [164:223] is the sub-list for method input_type
-	164, // [164:164] is the sub-list for extension type_name
-	164, // [164:164] is the sub-list for extension extendee
-	0,   // [0:164] is the sub-list for field type_name
+	192, // 115: agent.VPCRequest.remote_macs:type_name -> agent.VPCRequest.RemoteMacsEntry
+	60,  // 116: agent.VPCResponse.error:type_name -> agent.ErrorResponse
+	195, // 117: agent.ExportProgress.started_at:type_name -> google.protobuf.Timestamp
+	118, // 118: agent.GetExportProgressResponse.exports:type_name -> agent.ExportProgress
+	60,  // 119: agent.GetExportProgressResponse.error:type_name -> agent.ErrorResponse
+	60,  // 120: agent.SetConsoleAccessResponse.error:type_name -> agent.ErrorResponse
+	60,  // 121: agent.SetQuarantineResponse.error:type_name -> agent.ErrorResponse
+	60,  // 122: agent.AgentUpdateResponse.error:type_name -> agent.ErrorResponse
+	127, // 123: agent.PreflightResponse.checks:type_name -> agent.PreflightCheck
+	60,  // 124: agent.PreflightResponse.error:type_name -> agent.ErrorResponse
+	60,  // 125: agent.GetMigrationInfoResponse.error:type_name -> agent.ErrorResponse
+	131, // 126: agent.GetMigrationInfoResponse.disks:type_name -> agent.MigrationDiskInfo
+	133, // 127: agent.SetMigrationPeersRequest.peers:type_name -> agent.MigrationPeer
+	60,  // 128: agent.SetMigrationPeersResponse.error:type_name -> agent.ErrorResponse
+	136, // 129: agent.PrepareMigrationTargetRequest.disks:type_name -> agent.MigrationTargetDisk
+	60,  // 130: agent.PrepareMigrationTargetResponse.error:type_name -> agent.ErrorResponse
+	193, // 131: agent.PrepareMigrationTargetResponse.paths:type_name -> agent.PrepareMigrationTargetResponse.PathsEntry
+	129, // 132: agent.PullMigratedVMRequest.disks:type_name -> agent.MigrationDiskMap
+	60,  // 133: agent.PullMigratedVMResponse.error:type_name -> agent.ErrorResponse
+	60,  // 134: agent.AbortMigrationResponse.error:type_name -> agent.ErrorResponse
+	60,  // 135: agent.FinishMigrationTargetResponse.error:type_name -> agent.ErrorResponse
+	31,  // 136: agent.FinishMigrationSourceRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 137: agent.FinishMigrationSourceResponse.error:type_name -> agent.ErrorResponse
+	31,  // 138: agent.ResizeVMDiskRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 139: agent.ResizeVMDiskResponse.error:type_name -> agent.ErrorResponse
+	31,  // 140: agent.MoveVMDiskRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 141: agent.MoveVMDiskResponse.error:type_name -> agent.ErrorResponse
+	31,  // 142: agent.ListOrphanDisksRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 143: agent.ListOrphanDisksResponse.error:type_name -> agent.ErrorResponse
+	154, // 144: agent.ListOrphanDisksResponse.disks:type_name -> agent.OrphanDisk
+	31,  // 145: agent.DeleteOrphanDiskRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 146: agent.DeleteOrphanDiskResponse.error:type_name -> agent.ErrorResponse
+	60,  // 147: agent.PutImageResponse.error:type_name -> agent.ErrorResponse
+	11,  // 148: agent.ConfigureNICRequest.action:type_name -> agent.NICAction
+	60,  // 149: agent.ConfigureNICResponse.error:type_name -> agent.ErrorResponse
+	161, // 150: agent.ConfigureNICResponse.nics:type_name -> agent.VMNIC
+	163, // 151: agent.SetVLANBridgesRequest.bridges:type_name -> agent.VLANBridge
+	60,  // 152: agent.SetVLANBridgesResponse.error:type_name -> agent.ErrorResponse
+	165, // 153: agent.SetVLANBridgesResponse.bridges:type_name -> agent.VLANBridgeStatus
+	60,  // 154: agent.SetSharedPoolResponse.error:type_name -> agent.ErrorResponse
+	60,  // 155: agent.SharedPoolTokenResponse.error:type_name -> agent.ErrorResponse
+	60,  // 156: agent.SetCephClusterResponse.error:type_name -> agent.ErrorResponse
+	173, // 157: agent.CephStatusRequest.pools:type_name -> agent.CephRBDPool
+	60,  // 158: agent.CephStatusResponse.error:type_name -> agent.ErrorResponse
+	175, // 159: agent.CephStatusResponse.pools:type_name -> agent.CephPoolStatus
+	179, // 160: agent.FencedVM.disks:type_name -> agent.FencedDisk
+	60,  // 161: agent.SetFencedVMsResponse.error:type_name -> agent.ErrorResponse
+	178, // 162: agent.SetFencedVMsResponse.vms:type_name -> agent.FencedVM
+	31,  // 163: agent.RemoveFencedVMRequest.lvm_pools:type_name -> agent.LVMPool
+	60,  // 164: agent.RemoveFencedVMResponse.error:type_name -> agent.ErrorResponse
+	183, // 165: agent.SetOverlayRequest.peers:type_name -> agent.OverlayPeer
+	60,  // 166: agent.SetOverlayResponse.error:type_name -> agent.ErrorResponse
+	60,  // 167: agent.GetOverlayStatusResponse.error:type_name -> agent.ErrorResponse
+	183, // 168: agent.GetOverlayStatusResponse.peers:type_name -> agent.OverlayPeer
+	12,  // 169: agent.NodeAgent.RegisterNode:input_type -> agent.RegisterNodeRequest
+	14,  // 170: agent.NodeAgent.Heartbeat:input_type -> agent.HeartbeatRequest
+	29,  // 171: agent.NodeAgent.ExecuteVMCommand:input_type -> agent.VMCommandRequest
+	35,  // 172: agent.NodeAgent.GetVMStatus:input_type -> agent.VMStatusRequest
+	38,  // 173: agent.NodeAgent.StreamVMMetrics:input_type -> agent.VMMetricsRequest
+	45,  // 174: agent.NodeAgent.CreateSnapshot:input_type -> agent.SnapshotRequest
+	54,  // 175: agent.NodeAgent.ApplyNetworkConfig:input_type -> agent.NetworkConfigRequest
+	58,  // 176: agent.NodeAgent.StartVNCProxy:input_type -> agent.VNCProxyRequest
+	61,  // 177: agent.NodeAgent.GetNodeInfo:input_type -> agent.GetNodeInfoRequest
+	65,  // 178: agent.NodeAgent.ImportDisk:input_type -> agent.DiskImportRequest
+	67,  // 179: agent.NodeAgent.BackupDisk:input_type -> agent.BackupDiskRequest
+	71,  // 180: agent.NodeAgent.RestoreDisk:input_type -> agent.RestoreDiskRequest
+	77,  // 181: agent.NodeAgent.TestObjectStore:input_type -> agent.TestObjectStoreRequest
+	75,  // 182: agent.NodeAgent.DeleteBackupFiles:input_type -> agent.DeleteBackupFilesRequest
+	101, // 183: agent.NodeAgent.GetLiveMetrics:input_type -> agent.GetLiveMetricsRequest
+	105, // 184: agent.NodeAgent.ScanVMs:input_type -> agent.ScanVMsRequest
+	80,  // 185: agent.NodeAgent.CreateStorageVolume:input_type -> agent.CreateStorageVolumeRequest
+	82,  // 186: agent.NodeAgent.DeleteStorageVolume:input_type -> agent.DeleteStorageVolumeRequest
+	96,  // 187: agent.NodeAgent.GetStorageReport:input_type -> agent.GetStorageReportRequest
+	92,  // 188: agent.NodeAgent.MigrateVM:input_type -> agent.MigrateVMRequest
+	94,  // 189: agent.NodeAgent.SyncTemplate:input_type -> agent.SyncTemplateRequest
+	84,  // 190: agent.NodeAgent.AttachDisk:input_type -> agent.AttachDiskRequest
+	86,  // 191: agent.NodeAgent.DetachDisk:input_type -> agent.DetachDiskRequest
+	88,  // 192: agent.NodeAgent.DefineNetwork:input_type -> agent.DefineNetworkRequest
+	90,  // 193: agent.NodeAgent.UndefineNetwork:input_type -> agent.UndefineNetworkRequest
+	110, // 194: agent.NodeAgent.ProbeIPs:input_type -> agent.ProbeIPsRequest
+	112, // 195: agent.NodeAgent.ConfigureFloatingIP:input_type -> agent.FloatingIPRequest
+	114, // 196: agent.NodeAgent.ConfigureVPC:input_type -> agent.VPCRequest
+	116, // 197: agent.NodeAgent.SetQuarantine:input_type -> agent.SetQuarantineRequest
+	120, // 198: agent.NodeAgent.SetConsoleAccess:input_type -> agent.SetConsoleAccessRequest
+	121, // 199: agent.NodeAgent.ConsoleStream:input_type -> agent.ConsoleData
+	117, // 200: agent.NodeAgent.GetExportProgress:input_type -> agent.GetExportProgressRequest
+	103, // 201: agent.NodeAgent.GetGuestConnections:input_type -> agent.GetGuestConnectionsRequest
+	17,  // 202: agent.NodeAgent.SetNullRoute:input_type -> agent.SetNullRouteRequest
+	124, // 203: agent.NodeAgent.UpdateAgent:input_type -> agent.AgentUpdateChunk
+	24,  // 204: agent.NodeAgent.SetVMLimits:input_type -> agent.SetVMLimitsRequest
+	26,  // 205: agent.NodeAgent.SetVMHardware:input_type -> agent.SetVMHardwareRequest
+	126, // 206: agent.NodeAgent.GetPreflight:input_type -> agent.PreflightRequest
+	130, // 207: agent.NodeAgent.GetMigrationInfo:input_type -> agent.GetMigrationInfoRequest
+	134, // 208: agent.NodeAgent.SetMigrationPeers:input_type -> agent.SetMigrationPeersRequest
+	137, // 209: agent.NodeAgent.PrepareMigrationTarget:input_type -> agent.PrepareMigrationTargetRequest
+	139, // 210: agent.NodeAgent.PullMigratedVM:input_type -> agent.PullMigratedVMRequest
+	141, // 211: agent.NodeAgent.GetMigrationProgress:input_type -> agent.GetMigrationProgressRequest
+	143, // 212: agent.NodeAgent.AbortMigration:input_type -> agent.AbortMigrationRequest
+	145, // 213: agent.NodeAgent.FinishMigrationTarget:input_type -> agent.FinishMigrationTargetRequest
+	147, // 214: agent.NodeAgent.FinishMigrationSource:input_type -> agent.FinishMigrationSourceRequest
+	149, // 215: agent.NodeAgent.ResizeVMDisk:input_type -> agent.ResizeVMDiskRequest
+	151, // 216: agent.NodeAgent.MoveVMDisk:input_type -> agent.MoveVMDiskRequest
+	153, // 217: agent.NodeAgent.ListOrphanDisks:input_type -> agent.ListOrphanDisksRequest
+	156, // 218: agent.NodeAgent.DeleteOrphanDisk:input_type -> agent.DeleteOrphanDiskRequest
+	167, // 219: agent.NodeAgent.SetSharedPool:input_type -> agent.SetSharedPoolRequest
+	169, // 220: agent.NodeAgent.SharedPoolToken:input_type -> agent.SharedPoolTokenRequest
+	171, // 221: agent.NodeAgent.SetCephCluster:input_type -> agent.SetCephClusterRequest
+	174, // 222: agent.NodeAgent.CephStatus:input_type -> agent.CephStatusRequest
+	184, // 223: agent.NodeAgent.SetOverlay:input_type -> agent.SetOverlayRequest
+	186, // 224: agent.NodeAgent.GetOverlayStatus:input_type -> agent.GetOverlayStatusRequest
+	177, // 225: agent.NodeAgent.SetFencedVMs:input_type -> agent.SetFencedVMsRequest
+	181, // 226: agent.NodeAgent.RemoveFencedVM:input_type -> agent.RemoveFencedVMRequest
+	158, // 227: agent.NodeAgent.PutImage:input_type -> agent.ImageChunk
+	160, // 228: agent.NodeAgent.ConfigureNIC:input_type -> agent.ConfigureNICRequest
+	164, // 229: agent.NodeAgent.SetVLANBridges:input_type -> agent.SetVLANBridgesRequest
+	13,  // 230: agent.NodeAgent.RegisterNode:output_type -> agent.RegisterNodeResponse
+	20,  // 231: agent.NodeAgent.Heartbeat:output_type -> agent.HeartbeatResponse
+	33,  // 232: agent.NodeAgent.ExecuteVMCommand:output_type -> agent.VMCommandResponse
+	36,  // 233: agent.NodeAgent.GetVMStatus:output_type -> agent.VMStatusResponse
+	39,  // 234: agent.NodeAgent.StreamVMMetrics:output_type -> agent.VMMetricsResponse
+	46,  // 235: agent.NodeAgent.CreateSnapshot:output_type -> agent.SnapshotResponse
+	55,  // 236: agent.NodeAgent.ApplyNetworkConfig:output_type -> agent.NetworkConfigResponse
+	59,  // 237: agent.NodeAgent.StartVNCProxy:output_type -> agent.VNCProxyResponse
+	62,  // 238: agent.NodeAgent.GetNodeInfo:output_type -> agent.GetNodeInfoResponse
+	66,  // 239: agent.NodeAgent.ImportDisk:output_type -> agent.DiskImportResponse
+	70,  // 240: agent.NodeAgent.BackupDisk:output_type -> agent.BackupDiskResponse
+	79,  // 241: agent.NodeAgent.RestoreDisk:output_type -> agent.RestoreDiskResponse
+	78,  // 242: agent.NodeAgent.TestObjectStore:output_type -> agent.TestObjectStoreResponse
+	76,  // 243: agent.NodeAgent.DeleteBackupFiles:output_type -> agent.DeleteBackupFilesResponse
+	102, // 244: agent.NodeAgent.GetLiveMetrics:output_type -> agent.GetLiveMetricsResponse
+	106, // 245: agent.NodeAgent.ScanVMs:output_type -> agent.ScanVMsResponse
+	81,  // 246: agent.NodeAgent.CreateStorageVolume:output_type -> agent.CreateStorageVolumeResponse
+	83,  // 247: agent.NodeAgent.DeleteStorageVolume:output_type -> agent.DeleteStorageVolumeResponse
+	100, // 248: agent.NodeAgent.GetStorageReport:output_type -> agent.GetStorageReportResponse
+	93,  // 249: agent.NodeAgent.MigrateVM:output_type -> agent.MigrateVMResponse
+	95,  // 250: agent.NodeAgent.SyncTemplate:output_type -> agent.SyncTemplateResponse
+	85,  // 251: agent.NodeAgent.AttachDisk:output_type -> agent.AttachDiskResponse
+	87,  // 252: agent.NodeAgent.DetachDisk:output_type -> agent.DetachDiskResponse
+	89,  // 253: agent.NodeAgent.DefineNetwork:output_type -> agent.DefineNetworkResponse
+	91,  // 254: agent.NodeAgent.UndefineNetwork:output_type -> agent.UndefineNetworkResponse
+	111, // 255: agent.NodeAgent.ProbeIPs:output_type -> agent.ProbeIPsResponse
+	113, // 256: agent.NodeAgent.ConfigureFloatingIP:output_type -> agent.FloatingIPResponse
+	115, // 257: agent.NodeAgent.ConfigureVPC:output_type -> agent.VPCResponse
+	123, // 258: agent.NodeAgent.SetQuarantine:output_type -> agent.SetQuarantineResponse
+	122, // 259: agent.NodeAgent.SetConsoleAccess:output_type -> agent.SetConsoleAccessResponse
+	121, // 260: agent.NodeAgent.ConsoleStream:output_type -> agent.ConsoleData
+	119, // 261: agent.NodeAgent.GetExportProgress:output_type -> agent.GetExportProgressResponse
+	104, // 262: agent.NodeAgent.GetGuestConnections:output_type -> agent.GetGuestConnectionsResponse
+	18,  // 263: agent.NodeAgent.SetNullRoute:output_type -> agent.SetNullRouteResponse
+	125, // 264: agent.NodeAgent.UpdateAgent:output_type -> agent.AgentUpdateResponse
+	28,  // 265: agent.NodeAgent.SetVMLimits:output_type -> agent.SetVMLimitsResponse
+	27,  // 266: agent.NodeAgent.SetVMHardware:output_type -> agent.SetVMHardwareResponse
+	128, // 267: agent.NodeAgent.GetPreflight:output_type -> agent.PreflightResponse
+	132, // 268: agent.NodeAgent.GetMigrationInfo:output_type -> agent.GetMigrationInfoResponse
+	135, // 269: agent.NodeAgent.SetMigrationPeers:output_type -> agent.SetMigrationPeersResponse
+	138, // 270: agent.NodeAgent.PrepareMigrationTarget:output_type -> agent.PrepareMigrationTargetResponse
+	140, // 271: agent.NodeAgent.PullMigratedVM:output_type -> agent.PullMigratedVMResponse
+	142, // 272: agent.NodeAgent.GetMigrationProgress:output_type -> agent.GetMigrationProgressResponse
+	144, // 273: agent.NodeAgent.AbortMigration:output_type -> agent.AbortMigrationResponse
+	146, // 274: agent.NodeAgent.FinishMigrationTarget:output_type -> agent.FinishMigrationTargetResponse
+	148, // 275: agent.NodeAgent.FinishMigrationSource:output_type -> agent.FinishMigrationSourceResponse
+	150, // 276: agent.NodeAgent.ResizeVMDisk:output_type -> agent.ResizeVMDiskResponse
+	152, // 277: agent.NodeAgent.MoveVMDisk:output_type -> agent.MoveVMDiskResponse
+	155, // 278: agent.NodeAgent.ListOrphanDisks:output_type -> agent.ListOrphanDisksResponse
+	157, // 279: agent.NodeAgent.DeleteOrphanDisk:output_type -> agent.DeleteOrphanDiskResponse
+	168, // 280: agent.NodeAgent.SetSharedPool:output_type -> agent.SetSharedPoolResponse
+	170, // 281: agent.NodeAgent.SharedPoolToken:output_type -> agent.SharedPoolTokenResponse
+	172, // 282: agent.NodeAgent.SetCephCluster:output_type -> agent.SetCephClusterResponse
+	176, // 283: agent.NodeAgent.CephStatus:output_type -> agent.CephStatusResponse
+	185, // 284: agent.NodeAgent.SetOverlay:output_type -> agent.SetOverlayResponse
+	187, // 285: agent.NodeAgent.GetOverlayStatus:output_type -> agent.GetOverlayStatusResponse
+	180, // 286: agent.NodeAgent.SetFencedVMs:output_type -> agent.SetFencedVMsResponse
+	182, // 287: agent.NodeAgent.RemoveFencedVM:output_type -> agent.RemoveFencedVMResponse
+	159, // 288: agent.NodeAgent.PutImage:output_type -> agent.PutImageResponse
+	162, // 289: agent.NodeAgent.ConfigureNIC:output_type -> agent.ConfigureNICResponse
+	166, // 290: agent.NodeAgent.SetVLANBridges:output_type -> agent.SetVLANBridgesResponse
+	230, // [230:291] is the sub-list for method output_type
+	169, // [169:230] is the sub-list for method input_type
+	169, // [169:169] is the sub-list for extension type_name
+	169, // [169:169] is the sub-list for extension extendee
+	0,   // [0:169] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_agent_proto_init() }
@@ -16590,7 +17135,7 @@ func file_api_proto_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_agent_proto_rawDesc), len(file_api_proto_agent_proto_rawDesc)),
 			NumEnums:      12,
-			NumMessages:   176,
+			NumMessages:   182,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

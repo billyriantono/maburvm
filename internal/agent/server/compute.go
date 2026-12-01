@@ -367,7 +367,7 @@ func (s *NodeAgentService) enterRescue(req *pb.VMCommandRequest) error {
 		_ = os.Remove(path)
 		return err
 	}
-	if err := injectGuestConfig(path, "rescue", vmCfg, cfg.GetRootPassword(), cfg.GetSshPublicKey(), ""); err != nil {
+	if err := injectGuestConfig(path, "rescue", vmCfg, cfg.GetRootPassword(), cfg.GetSshPublicKey(), "", 0); err != nil {
 		_ = os.Remove(path)
 		return fmt.Errorf("could not set up the rescue system: %w", err)
 	}

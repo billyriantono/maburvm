@@ -248,3 +248,20 @@ func TestNetworkConfigUsesPoolNameservers(t *testing.T) {
 		}
 	}
 }
+
+// The guest of a private network that spans nodes is given its MTU at first
+// boot, Linux and Windows alike; any other guest's config is unchanged.
+func TestNetworkConfigMTU(t *testing.T) {
+	cfg := Config{MACAddress: "52:54:00:AA:BB:CC", IPAddress: "10.0.0.5", Prefix: 24, Gateway: "10.0.0.1", MTU: 1370}
+	if got := networkConfig(cfg); !strings.Contains(got, "    set-name: eth0\n    mtu: 1370\n    dhcp4: false\n") {
+		t.Fatalf("mtu missing or misplaced:\n%s", got)
+	}
+	cfg.Windows = true
+	if got := networkConfig(cfg); !strings.Contains(got, "\n    mtu: 1370\n") {
+		t.Fatalf("mtu missing for Windows:\n%s", got)
+	}
+	cfg.MTU, cfg.Windows = 0, false
+	if got := networkConfig(cfg); strings.Contains(got, "mtu") {
+		t.Fatalf("no MTU was asked for:\n%s", got)
+	}
+}

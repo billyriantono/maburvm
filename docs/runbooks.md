@@ -22,6 +22,8 @@ and database queries with `$DC exec postgres psql -U maburvm -d maburvm`
 8. [A VM that keeps crashing, or a guest agent that does not answer](#8-a-vm-that-keeps-crashing-or-a-guest-agent-that-does-not-answer)
 9. [Shared pool not usable on a node](#9-shared-pool-not-usable-on-a-node)
 10. [Attaching an existing Ceph cluster](#10-attaching-an-existing-ceph-cluster)
+11. [Private network overlay between nodes](#11-private-network-overlay-between-nodes)
+12. [Private networks across nodes](#12-private-networks-across-nodes)
 
 ## 1. Node down
 
@@ -719,3 +721,458 @@ snapshots of the images and are kept.
 To see what holds an image: `rbd $R lock ls maburvm-vms/<image>`,
 `rbd $R status maburvm-vms/<image>`, and `ceph osd blocklist ls` with the
 cluster's admin key.
+
+## 11. Private network overlay between nodes
+
+The overlay is a WireGuard mesh between the nodes staff enable it on (admin
+guide, section 5.4a). This runbook sets it up on two nodes, proves it with
+throwaway VMs, and says what to do when a link is down. Nothing here touches
+a node the overlay is not enabled on, and on an enabled node only the
+interface `mvw0`, its /32 routes and the chains `MABURVM-OVERLAY-IN`,
+`MABURVM-OVERLAY-FWD`, `MABURVM-OVERLAY-PRE`, `MABURVM-OVERLAY-OUT` and
+`MABURVM-OVERLAY-LOCAL` are created. Putting a private network on both nodes
+is [section 12](#12-private-networks-across-nodes).
+
+Below, **A** and **B** are the two nodes, `A_PUB` and `B_PUB` their endpoint
+addresses, and the default range and port are used (A gets `100.96.0.1`, B
+`100.96.0.2`, UDP 51820). Commands run as root on the node named.
+
+### 11.1 Before enabling
+
+1. Update the agent on both nodes (Settings, System), one node at a time. A
+   node that was not updated shows "Needs an agent update" and is refused.
+2. On both nodes: `apt install wireguard-tools` (`dnf install
+   wireguard-tools` on the RHEL family). Run **Check now** under Host checks
+   on each node's page; "WireGuard" and "VXLAN" must pass without the word
+   "Optional".
+3. Open UDP 51820 between `A_PUB` and `B_PUB`, both directions, on any
+   firewall outside the nodes. Nothing else on either node may receive UDP
+   51820: `ss -ulnp | grep 51820` prints nothing, and
+   `iptables -t nat -S | grep -- '--dport 51820'` shows no forward to a VM
+   (the panel refuses to enable the overlay on a port a forward or NAT port
+   block holds, and keeps forwards off it afterwards).
+4. Make sure the range is free: on both nodes
+   `ip -4 route show | grep -E '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'`
+   and `ip -4 addr show | grep 'inet 100\.'` should print nothing that
+   overlaps `100.96.0.0/24`. If they do, set another range first (node page,
+   while no node is enabled).
+5. Save what each node looks like now, to compare afterwards:
+
+   ```bash
+   mkdir -p /root/overlay-test && cd /root/overlay-test
+   ip -4 addr show > addr.before; ip -4 route show > route.before
+   ip rule show > rule.before; iptables-save | grep -v '^#' | sed 's/\[[0-9:]*\]//' > ipt.before
+   ```
+
+### 11.2 Enable and prove the link
+
+1. On A's page, Private network overlay, **Enable on this node**. Expect "In
+   the mesh", overlay address `100.96.0.1`, and "No other node is enabled
+   yet". On A:
+
+   ```bash
+   ip -4 addr show dev mvw0        # inet 100.96.0.1/32
+   wg show mvw0                    # listening port 51820, no peers
+   ls -l /var/lib/maburvm/overlay  # private.key is -rw------- root
+   journalctl -u maburvm-agent -n 50 | grep -ci 'privatekey\|private.key = '   # 0
+   ```
+
+   B must be untouched: `ip link show mvw0` fails there.
+2. On B's page, **Enable on this node**. Within half a minute on both nodes:
+
+   ```bash
+   wg show mvw0                    # one peer, "latest handshake: N seconds ago", allowed ips <peer>/32
+   ip -4 route show dev mvw0       # exactly one line: the other node's overlay address
+   ```
+
+   From A: `ping -c 3 100.96.0.2`. From B: `ping -c 3 100.96.0.1`. Both
+   answer, unless a node's own `INPUT` drops ICMP: then the handshake and
+   `wg show mvw0 transfer` growing on both sides are the proof. `tcpdump -ni <uplink> udp port 51820 -c 5` on either node shows
+   only WireGuard packets between `A_PUB` and `B_PUB`.
+3. Both pages show the link **Up** with a recent handshake after **Check
+   now**.
+4. Nothing else changed. On each node:
+
+   ```bash
+   cd /root/overlay-test
+   ip -4 addr show > addr.after; ip -4 route show > route.after
+   ip rule show > rule.after; iptables-save | grep -v '^#' | sed 's/\[[0-9:]*\]//' > ipt.after
+   diff addr.before addr.after; diff route.before route.after; diff rule.before rule.after; diff ipt.before ipt.after
+   ```
+
+   The only differences: `mvw0` and its address; one route
+   `100.96.0.x dev mvw0 scope link`; in the mangle table the chains
+   `MABURVM-OVERLAY-FWD`, `MABURVM-OVERLAY-PRE`, `MABURVM-OVERLAY-OUT` and
+   `MABURVM-OVERLAY-LOCAL` with their jumps at the top of `FORWARD`,
+   `PREROUTING`, `OUTPUT` and `INPUT`; and, only on
+   a node whose `INPUT` filters, in the filter table `MABURVM-OVERLAY-IN`
+   with one accept for the other node's address, one for VXLAN (UDP 4789)
+   arriving on `mvw0`, and its jump at the top of `INPUT`. No default route, no change to a bridge, a
+   VPC namespace or a VM's rules. `rule` shows no difference.
+
+### 11.3 Guests cannot use the overlay (throwaway VM)
+
+1. Create a throwaway VM on A in a private network (or on a NAT plan), log in
+   on its console.
+2. From the VM: `ping -c 3 1.1.1.1` answers (its internet is as before), and
+   `ping -c 3 -W 2 100.96.0.2` (the other node) and `ping -c 3 -W 2
+   100.96.0.1` (its own node) both get **no** answer.
+3. On A, `iptables -t mangle -vnL MABURVM-OVERLAY-LOCAL` shows the packet
+   counter of the `-d 100.96.0.0/24` rule grown by the pings to A's own
+   address, `iptables -t mangle -vnL MABURVM-OVERLAY-FWD` the `-o mvw0` rule
+   grown by the pings to the other node, and A's own `ping -c 1 100.96.0.1`
+   still answers (it goes over `lo`).
+4. Bridged VMs are untouched: `iptables -t mangle -vnL MABURVM-OVERLAY-PRE`
+   counts nothing but packets on `mvw0`.
+5. Delete the throwaway VM.
+
+### 11.4 It puts itself back
+
+On A, with the link up (each step restores within five minutes, the agent's
+check interval; `journalctl -u maburvm-agent -f` shows the line):
+
+```bash
+iptables -t mangle -F MABURVM-OVERLAY-FWD  # back: "private network overlay: put back forward guard"
+iptables -t mangle -F MABURVM-OVERLAY-PRE  # back: "... inbound guard"
+iptables -t mangle -F MABURVM-OVERLAY-OUT  # back: "... outbound guard"
+iptables -t mangle -F MABURVM-OVERLAY-LOCAL  # back: "... VXLAN guard"
+ip route del 100.96.0.2 dev mvw0         # back: "... route to 100.96.0.2"
+ip link del mvw0                         # back: interface, address, route; handshake resumes
+systemctl restart maburvm-agent          # mvw0 stays up throughout; wg show keeps its handshake
+```
+
+After a reboot of the node (do not reboot a production node for this; check
+at its next planned reboot) `mvw0` and its peers are back before the agent
+serves, with the panel reachable or not.
+
+### 11.5 The alert
+
+1. On B, drop the port by hand, in the raw table (a drop in `INPUT` would
+   be answered by the agent's own accept at its next check):
+   `iptables -t raw -I PREROUTING -p udp --dport 51820 -m comment --comment overlay-test -j DROP`
+2. After about seven minutes (five without a handshake, then the panel's
+   next checks) the link shows **Down** on both pages and Alerts lists "Nodes
+   A and B have lost their private network link".
+3. Remove the rule:
+   `iptables -t raw -D PREROUTING -p udp --dport 51820 -m comment --comment overlay-test -j DROP`
+   The handshake resumes within half a minute, the link shows **Up**, and
+   the alert closes after the settle time (ten minutes by default).
+
+### 11.6 When a link is Down
+
+Work from one node of the pair, then the other:
+
+1. `wg show mvw0`: is the peer listed, with the endpoint you expect? "latest
+   handshake" missing or old means packets are not getting through or the
+   keys do not match. A peer that is not listed: press **Check now**; the
+   panel sends the list again.
+2. Reachability: `tcpdump -ni <uplink> udp port 51820` on both nodes. Packets
+   leaving one and not arriving at the other is a firewall or route between
+   the sites. Arriving but unanswered: `iptables -vnL INPUT | head` and
+   `iptables -vnL MABURVM-OVERLAY-IN` on the receiving node (the chain exists
+   only where `INPUT` can drop); an nftables
+   table of your own (`nft list ruleset | grep -n 51820`) is not managed by
+   the agent.
+3. A node behind NAT, or reached by the panel on another network than the
+   nodes use between them: set its **Endpoint address** on its page.
+4. Keys: the public key on each node's page must be the one `wg show mvw0`
+   prints as `public key` on that node, and as `peer` on the other. If a
+   node's data directory was restored or wiped, **Check now** rebuilds its
+   end with a new key and the others follow at their next check.
+5. "Needs attention" with a note about a route or address overlapping the
+   range: something on that node now uses the range. Remove it, or disable
+   the overlay everywhere and set another range.
+6. Large packets stall while pings work: the path carries less than 1500
+   bytes. Set `MABURVM_OVERLAY_MTU` on both nodes
+   ([node-setup.md §6](node-setup.md#6-agent-settings-reference)).
+
+### 11.7 Taking it off
+
+Disable it on each node's page. Check on the node:
+
+```bash
+ip link show mvw0                          # Device "mvw0" does not exist.
+iptables-save | grep -c MABURVM-OVERLAY    # 0
+ls /var/lib/maburvm/overlay                # No such file or directory
+```
+
+and the comparison from 11.2 step 4 now shows no difference. A node that
+does not answer is refused; **Take it out without the node** makes the
+others drop it. When that node is back, enable and disable the overlay on it
+once to remove what it still has, or remove it by hand: `ip link del mvw0`,
+delete the five chains (`iptables -t mangle -D FORWARD -j
+MABURVM-OVERLAY-FWD; iptables -t mangle -F MABURVM-OVERLAY-FWD; iptables -t
+mangle -X MABURVM-OVERLAY-FWD`, the same with `PREROUTING` and
+`MABURVM-OVERLAY-PRE`, `OUTPUT` and `MABURVM-OVERLAY-OUT`, `INPUT` and
+`MABURVM-OVERLAY-LOCAL`, and without `-t mangle` for `INPUT` and
+`MABURVM-OVERLAY-IN`), and
+`rm -r /var/lib/maburvm/overlay`. Rolling the
+panel back past migration 096 is refused while the overlay is enabled on a
+node. Disabling is refused while a private network uses the node to reach
+another (section 12): move or delete those VMs first.
+
+Only VXLAN (UDP 4789) and ICMP are taken from another node over `mvw0`; a
+TCP test between two overlay addresses (`iperf3`, `ssh`) is dropped by
+`MABURVM-OVERLAY-PRE` and is not a fault.
+
+## 12. Private networks across nodes
+
+A private network (VPC) may have VMs on any node the overlay is enabled on
+(admin guide, section 5.4b). This runbook puts one on two nodes with
+throwaway VMs and proves each property. Do section 11 first: the overlay
+must be enabled on both nodes with the link **Up**.
+
+Nothing here touches an existing VM, private network, bridge, route or
+firewall rule. A private network changes on a node only when a VM of it is
+placed on a second node.
+
+Below, **A** is the node the test network is created on and **B** the other;
+`A_PUB`, `B_PUB` are their public addresses and `100.96.0.1`, `100.96.0.2`
+their overlay addresses. Use a test customer account (**T1**) and a second
+one (**T2**) for the isolation test. Commands run as root on the node named,
+or in the guest named.
+
+### 12.1 Before
+
+1. Both agents and the panel are on the release with this feature. On each
+   node's page, Host checks, **Check now**: "VXLAN" passes without the word
+   "Optional" (it needs the `vxlan`, `sch_ingress` and `cls_flower` modules
+   and `ip`, `bridge` and `tc`).
+2. Save what each node looks like now:
+
+   ```bash
+   mkdir -p /root/vpc-test && cd /root/vpc-test
+   ip -o link show | awk -F': ' '{print $2}' | sort > link.before
+   ip netns list | awk '{print $1}' | sort > netns.before
+   iptables-save | grep -v '^#' | sed 's/\[[0-9:]*\]//' > ipt.before
+   ebtables-save 2>/dev/null | grep -v '^#' > ebt.before
+   pgrep -af dnsmasq | sort > dnsmasq.before
+   ```
+
+### 12.2 One network, two nodes
+
+1. As T1 create the private network `span-test`, `10.77.0.0/24`, in A's
+   region. Order the VM **a1** into it with no node chosen: it lands on A,
+   as always. On A, note the network's short id (`ID` below):
+
+   ```bash
+   ip netns list | grep mvpc-          # mvpc-<ID>
+   ip -o link show | grep -c mvx       # 0: nothing spans yet
+   ```
+
+   On B nothing of it exists: `ip link show mvb<ID>` fails.
+2. Create **b1** in the same network on node B. As staff: New VM, choose
+   node B; the pool `vpc-...` of `span-test` is now offered there. (A
+   customer does it by ordering in B's region.) The VM reaches Running.
+3. On **both** nodes:
+
+   ```bash
+   ip -d link show mvx<ID>
+   #   mtu 1500 ... master mvb<ID> ... vxlan id 4096 local 100.96.0.<own> ... dstport 4789 nolearning
+   bridge fdb show dev mvx<ID> | grep dst
+   #   00:00:00:00:00:00 dst 100.96.0.<other> via mvw0 self permanent
+   #   <MAC of the VM on the other node> dst 100.96.0.<other> via mvw0 self permanent
+   tc filter show dev mvx<ID> egress | grep -c 'pref .* flower.*handle'    # 6
+   tc filter show dev mvx<ID> ingress | grep -c 'pref .* flower.*handle'   # 6
+   ip netns exec mvpc-<ID> cat /sys/class/net/eth-int/address              # the same MAC on A and on B
+   ```
+
+   No entry may name anything but an overlay address and `via mvw0`.
+4. The private network's page shows both nodes with one VM each and
+   **MTU 1370**.
+5. The interface is built once and then left alone. A few minutes later on
+   both nodes, `journalctl -u maburvm-agent | grep -c 'VPCLink.*links
+   bridge'` still prints 1, and `ip -s link show mvx<ID>` shows counters
+   that kept growing (an interface made again every minute would start
+   from zero each time; if you see that, stop and report it).
+
+### 12.3 Reachability, and where the packets travel
+
+1. From a1: `ping -c 5 <b1>`. From b1: `ping -c 5 <a1>`. Both answer.
+2. While a ping runs, on A:
+
+   ```bash
+   tcpdump -ni mvw0 udp port 4789 -c 4        # VXLAN, between 100.96.0.1 and 100.96.0.2
+   timeout 10 tcpdump -ni <uplink> udp port 4789   # 0 packets: never on the public interface
+   tcpdump -ni <uplink> udp port 51820 -c 4   # WireGuard between A_PUB and B_PUB
+   ```
+
+3. Each guest uses its own node's gateway. In a1 and in b1:
+
+   ```bash
+   ping -c 3 10.77.0.1
+   ip neigh show 10.77.0.1       # the same gateway MAC in both guests (12.2 step 3)
+   curl -s https://ifconfig.me   # a1: A's address; b1: B's address
+   traceroute -n -m 3 1.1.1.1    # first hop 10.77.0.1, then that node's own upstream
+   ```
+
+4. The gateway and DHCP do not cross. On A, while b1 runs `ping 10.77.0.1`
+   and then renews its lease (`networkctl renew eth0`, or `dhclient -v eth0`):
+
+   ```bash
+   timeout 20 tcpdump -eni mvx<ID> 'arp host 10.77.0.1 or port 67 or port 68'   # 0 packets
+   ```
+
+   and on B `tc -s filter show dev mvx<ID> egress` shows the packet counters
+   of filters 3 (ARP for the gateway) and 5 or 6 (DHCP) growing: dropped
+   there, before the tunnel. b1 gets its lease from B.
+
+### 12.4 MTU
+
+b1 was created after the network spanned; a1 before.
+
+1. In b1: `ip link show eth0` says `mtu 1370`.
+
+   ```bash
+   ping -c 3 -M do -s 1342 <a1>    # answers: 1342 + 28 = 1370
+   ping -c 3 -M do -s 1343 <a1>    # refused locally: "message too long, mtu=1370"
+   ```
+
+2. In a1 (still at 1500):
+
+   ```bash
+   ping -c 3 -M do -s 1342 <b1>    # answers
+   ping -c 3 -s 1472 <b1>          # answers: carried between the nodes in two pieces
+   ping -c 3 -M do -s 1472 <b1>
+   ```
+
+   The last one must never be lost silently. On kernel 5.9 or later the node
+   answers "Frag needed and DF set (mtu = 1370)" and `ip route get <b1>` in
+   a1 then shows `mtu 1370`; on an older kernel the ping answers (carried in
+   two pieces). Run it for ten seconds: no run of plain timeouts.
+3. `tracepath -n <b1>` from a1 ends with `pmtu 1370` (kernel 5.9 or later).
+4. Lower a1's MTU the way a customer would: reboot it (DHCP guests), or
+   `ip link set dev eth0 mtu 1370`. Then step 1 holds in a1 too.
+
+### 12.5 Throughput
+
+In b1 `iperf3 -s`; in a1 `iperf3 -c <b1> -t 20`, then `-R`. Note both
+figures, and `top` on both nodes meanwhile (WireGuard's `kworker` threads).
+Repeat before step 12.4.4 and after it: a guest at 1500 is slower for bulk
+transfers to the other node than one at 1370. Compare with the same test
+between the nodes' public addresses to see what the path itself gives.
+
+### 12.6 Another customer with the same subnet
+
+1. As T2 create `span-other` with the **same** `10.77.0.0/24` in A's region,
+   and a VM **o1** in it on B (its short id is `OID`). Create **o2** in it on
+   A, so that it spans too.
+2. On both nodes: `ip -d link show mvx<OID>` shows `vxlan id 4097` and
+   `master mvb<OID>`: another id, another bridge. `bridge fdb show dev
+   mvx<OID> | grep dst` lists o1's or o2's MAC only, never a1's or b1's, and
+   `bridge fdb show dev mvx<ID> | grep dst` never o1's or o2's.
+3. o1 and o2 reach each other. From o1 and o2, ping the addresses of a1 and
+   b1 that their own network does not use: no answer, and `ip neigh` shows
+   them `FAILED`. Where an address exists in both networks, the answer comes
+   from the customer's own VM: `arping -c 3 -I eth0 <address>` in b1 gets
+   replies from one MAC only, a1's.
+4. Guests cannot reach the overlay: from b1 and from o1,
+   `ping -c 2 -W 2 100.96.0.1` and `ping -c 2 -W 2 100.96.0.2` get no
+   answer. Nor can a network's router: on B
+   `ip netns exec mvpc-<ID> ping -c 2 -W 2 100.96.0.1` gets none.
+5. VXLAN from outside the overlay is refused. From A:
+   `echo x | nc -u -w 1 B_PUB 4789`. On B
+   `iptables -t mangle -vnL MABURVM-OVERLAY-LOCAL` shows the DROP rule's
+   counter grown by one.
+6. Neither network's pool is ever picked by itself. As staff, on o1's page
+   add an IPv4 address without choosing a pool (or grant an IP request of
+   T2's for o1): the address comes from a public pool of B, never from
+   `10.77.0.0/24`, and o1 gets no card on `mvb<ID>`. Release it again.
+
+### 12.7 It puts itself back
+
+On B, with a ping from a1 to b1 running:
+
+```bash
+systemctl restart maburvm-agent    # the ping loses nothing; mvx<ID> is not remade
+ip link del mvx<ID>                # back within about a minute (the panel's next pass), at the latest
+                                   # five (the agent's own check), with filters and entries
+tc qdisc del dev mvx<ID> clsact    # the interface is made again from nothing, filters first
+bridge fdb del 00:00:00:00:00:00 dev mvx<ID>   # the entry is back
+iptables -t mangle -F MABURVM-OVERLAY-LOCAL    # the VXLAN guard is back as the link is next checked (a minute, at most five)
+```
+
+After each, repeat 12.2 step 3 on B. `journalctl -u maburvm-agent | grep
+VPCLink` shows the rebuild.
+
+A reboot of the node (do not reboot a production node for this; check at its
+next planned reboot): bridge, namespace, VXLAN interface, entries and
+filters are back before the agent serves, with the panel reachable or not;
+the network's VMs set to autostart are started; b1 answers a1 again.
+
+### 12.8 Moving a VM across
+
+1. b1's page, Move, destination A, **Check**: it can move, with the note
+   that the network has VMs on more than one node. Move it live. The ping
+   from a1 loses a few seconds at most.
+2. Now no VM of `span-test` is on B. Within about three minutes, on B:
+   `ip link show mvx<ID>`, `ip link show mvb<ID>` and
+   `ip netns list | grep mvpc-<ID>` all find nothing. On A `ip link show
+   mvx<ID>` fails too (one node again), a1 and b1 still reach each other
+   and the gateway, and the gateway keeps its MAC.
+3. Move b1 back to B, live. The network is built on B before the VM
+   arrives (12.2 step 3 holds on both nodes); on A
+   `bridge fdb show dev mvx<ID> | grep <b1's MAC>` names `100.96.0.2`.
+4. Refusals, each with its reason and nothing changed:
+   - a move of b1 to a node without the overlay (if you have one): Check
+     names the node the overlay is missing on;
+   - a floating IP from A's range attached to b1 (on B): refused, its range
+     is not routed to the VM's node. Attached to a1 it works, and a1 then
+     does not move until it is detached;
+   - Disable the overlay on B's page: refused, naming `span-test`.
+
+### 12.9 Taking it all away
+
+1. Delete a1, b1, o1, o2, then both private networks.
+2. Within about five minutes, on **both** nodes:
+
+   ```bash
+   cd /root/vpc-test
+   ip -o link show | awk -F': ' '{print $2}' | sort > link.after;  diff link.before link.after
+   ip netns list | awk '{print $1}' | sort > netns.after;          diff netns.before netns.after
+   iptables-save | grep -v '^#' | sed 's/\[[0-9:]*\]//' > ipt.after; diff ipt.before ipt.after
+   ebtables-save 2>/dev/null | grep -v '^#' > ebt.after;           diff ebt.before ebt.after
+   pgrep -af dnsmasq | sort > dnsmasq.after;                       diff dnsmasq.before dnsmasq.after
+   grep -c '<ID>\|<OID>' /var/lib/maburvm/vpc-config.json          # 0
+   ls /var/lib/maburvm/dhcp-mvb<ID>.* /var/lib/maburvm/dhcp-mvb<OID>.* 2>/dev/null   # nothing
+   bridge fdb show | grep -c 'dst 100\.96\.'                       # 0
+   ```
+
+   No difference: no `mvx`, `mvb`, `mvi`, `mvu` interface, no `mvpc-`
+   namespace, no rule, no lease server and no forwarding entry is left.
+3. On the panel host: `SELECT * FROM vpc_nodes;` returns no row.
+
+### 12.10 When a VM cannot reach the others
+
+1. The link between the two nodes: section 11.6. A link that is Down stops
+   all traffic of every private network between those two nodes; VMs on one
+   node keep reaching each other and the internet.
+2. On each node, 12.2 step 3. A missing interface or entry: the panel sends
+   them again every minute, so look at why it fails. `journalctl -u
+   maburvm-agent | grep -i 'VPCLink\|link to the other nodes'` on the node,
+   and the panel's log for "private networks not in line on every node".
+   - "the private network overlay is not enabled on this node": enable it
+     (section 11), or move the VM off.
+   - "is not the overlay address of a node this node's overlay knows": the
+     node has not taken the current list of nodes; **Check now** on its
+     overlay card.
+   - "filters could not be installed": the node lacks `tc`, `sch_ingress`
+     or `cls_flower`. Install them; nothing is left half built meanwhile.
+   - "the overlay's firewall guards are not in place, so the link is down":
+     `iptables` failed on the node (`iptables -t mangle -S | head` to see
+     why). The link stays down until the guards are back, since without
+     them the node would take VXLAN from the internet.
+   - "too old to link a private network": update the node's agent.
+3. Counters: `tc -s filter show dev mvx<ID> egress` and `ingress`. Filters
+   1 and 2 (the gateway's MAC) growing fast on ingress means the other
+   node's gateway frames arrive here: that node's filters are missing; run
+   step 2 there.
+4. Large transfers between sites are slow or stall while pings work: the
+   guest's MTU (12.4), then the path's (section 11.6, step 6). After
+   lowering `MABURVM_OVERLAY_MTU`, set the panel's `MABURVM_VPC_MTU` (admin
+   guide, section 5.4b).
+5. A VM that was just created, moved or deleted is followed within a
+   minute. A node that was down is brought in line when it answers again; a
+   network is taken off a node it no longer has VMs on, or that was deleted
+   while the node was down, once that node answers (`vpc_nodes` keeps the
+   node's row until then).

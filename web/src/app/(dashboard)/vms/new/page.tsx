@@ -37,6 +37,8 @@ import { useStoragePools } from "@/lib/hooks/use-storage"
 import { useNodes } from "@/lib/hooks/use-nodes"
 import { useIPPools } from "@/lib/hooks/use-ipam"
 import { useNetworks } from "@/lib/hooks/use-networks"
+import { useVPCs } from "@/lib/hooks/use-vpcs"
+import { vpcOfPool, vpcPlaceableOn } from "@/lib/vpc"
 import { useSSHKeys } from "@/lib/hooks/use-ssh-keys"
 import { usePlans } from "@/lib/hooks/use-plans"
 import { planPrice } from "@/lib/plans"
@@ -253,14 +255,19 @@ function NewVMForm() {
   // allocate a non-routable IP (the backend rejects it). A pool with no node
   // binding works on any node; a node-bound pool only shows once its node is
   // selected (node is picked in step 1, before this step 4).
+  // A private network's pool is also usable on every node the network reaches
+  // through the overlay, before it has a VM there.
+  const { data: vpcs } = useVPCs()
   const nodePools = useMemo(() => {
     const nodeId = watchedValues.nodeId
     return pools.filter((p) => {
+      const vpc = vpcOfPool(p, vpcs ?? [])
+      if (vpc && vpc.placeable_nodes) return vpcPlaceableOn(vpc, nodeId ?? "")
       const bound = p.node_ids && p.node_ids.length > 0 ? p.node_ids : p.node_id ? [p.node_id] : []
       if (bound.length === 0) return true // unbound → usable on any node
       return !!nodeId && bound.includes(nodeId) // node-bound → only when that node is selected
     })
-  }, [pools, watchedValues.nodeId])
+  }, [pools, vpcs, watchedValues.nodeId])
   // Address pools give the VM its IPv4; delegating IPv6 pools give it a routed
   // /64 on top, which rides on that IPv4 interface.
   const availablePools = useMemo(() => nodePools.filter((p) => !p.delegated_prefix_len), [nodePools])
@@ -1199,6 +1206,9 @@ function NewVMForm() {
                                 {pool.cidr && (
                                   <span className="text-muted-foreground text-sm">({pool.cidr})</span>
                                 )}
+                                {vpcOfPool(pool, vpcs ?? []) && (
+                                  <span className="text-muted-foreground text-sm">private network {vpcOfPool(pool, vpcs ?? [])?.name}</span>
+                                )}
                               </div>
                             </SelectItem>
                           ))}
@@ -1208,7 +1218,8 @@ function NewVMForm() {
                   />
                 )}
                 <p className="text-xs text-muted-foreground">
-                  Selecting a pool assigns the next available public IP automatically.
+                  Selecting a pool assigns the next available address automatically. A private network&apos;s pool is
+                  offered on its own node and on every node it reaches through the private network overlay.
                 </p>
               </div>
 

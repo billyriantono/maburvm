@@ -338,7 +338,7 @@ answer 2xx within ten seconds.
 
 `status` is `firing`, `resolved` or `event` (a failure with no "resolved");
 `kind` is `node_offline`, `node_silent`, `storage_pool`, `firewall_off`,
-`backup_failed`, `job_failed` or `network_drift`; `key` is the same for the firing and resolved
+`backup_failed`, `job_failed`, `network_drift` or `overlay_link`; `key` is the same for the firing and resolved
 message of one alert. A test alert has `"test": true`. Both outbound payloads
 gain fields over time; none are renamed or removed.
 
