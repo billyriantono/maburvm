@@ -228,3 +228,18 @@ func TestRouterAndWindowsUseResolvers(t *testing.T) {
 		t.Fatal("a resolver that is not an address was accepted")
 	}
 }
+
+func TestNMKeyfilesMTU(t *testing.T) {
+	n := LinuxNetwork{MAC: "52:54:00:aa:bb:cc", Address: "192.0.2.10", Prefix: 24, Gateway: "192.0.2.1", MTU: 1370,
+		NICs: []GuestNIC{{MAC: "52:54:00:aa:bb:cd", Addresses: []GuestAddr{{Address: "10.0.0.2", Prefix: 24}}}}}
+	files := NMKeyfiles(n)
+	if !strings.Contains(files[0].Content, "mac-address=52:54:00:AA:BB:CC\nmtu=1370\n\n[ipv4]\n") {
+		t.Fatalf("primary card lacks mtu under [ethernet]:\n%s", files[0].Content)
+	}
+	if strings.Contains(files[1].Content, "mtu=") {
+		t.Fatalf("mtu leaked onto a second card:\n%s", files[1].Content)
+	}
+	if strings.Contains(NMKeyfiles(LinuxNetwork{MAC: n.MAC, Address: n.Address, Prefix: 24})[0].Content, "mtu=") {
+		t.Fatal("mtu written when MTU is 0")
+	}
+}

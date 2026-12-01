@@ -47,7 +47,7 @@ bin/
 *.out
 coverage.txt
 *.cover
-vendor/
+/vendor/
 
 # --- Node / web build output & deps (rebuilt inside Dockerfile.web) ---
 web/node_modules/

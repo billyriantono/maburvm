@@ -1236,6 +1236,23 @@ func injectGuestConfig(diskPath, hostname string, vmCfg libvirt.VMConfig, rootPa
 			"--mkdir", "/etc/cloud/cloud.cfg.d",
 			"--write", "/etc/cloud/cloud.cfg.d/99-maburvm-network.cfg:network: {config: disabled}\n")
 
+		// RHEL family (AlmaLinux, Rocky, CentOS Stream, Fedora) has no
+		// systemd-networkd, so the unit above is never read and — with
+		// cloud-init's network turned off — the guest boots with no address.
+		// Give NetworkManager its own profile; it is kept only on guests that run
+		// NetworkManager and not networkd, so a guest is never configured twice.
+		n := linuxNetwork(vmCfg.MACAddress, guestNet{IP: vmCfg.IPAddress, Prefix: vmCfg.Netmask, Gateway: vmCfg.Gateway,
+			V6: guestIPv6From(vmCfg.IPv6Address, vmCfg.IPv6Gateway, vmCfg.IPv6DNS), DNS: vmCfg.DNS})
+		n.MTU = mtu
+		kf := guestos.NMKeyfiles(n)[0]
+		nmPath := "/etc/NetworkManager/system-connections/" + kf.Name
+		args = append(args,
+			"--mkdir", "/etc/NetworkManager/system-connections",
+			"--write", nmPath+":"+kf.Content,
+			// NetworkManager ignores a keyfile anyone but root can read.
+			"--chmod", "0600:"+nmPath,
+			"--run-command", "if [ -e /usr/lib/systemd/systemd-networkd ] || [ ! -e /usr/sbin/NetworkManager ]; then rm -f "+nmPath+"; fi")
+
 		// Populate the upstream gateway's ARP cache as soon as the guest is online.
 		// A brand-new VM that sends no outbound traffic on first boot never teaches
 		// the gateway its MAC, so if the gateway still has a stale ARP entry for this

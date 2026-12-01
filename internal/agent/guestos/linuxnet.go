@@ -111,8 +111,12 @@ func NMKeyfiles(n LinuxNetwork) []struct{ Name, Content string } {
 	var out []struct{ Name, Content string }
 	for i, c := range n.cards() {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# Managed by MaburVM: rewritten when this server's addresses change in the panel.\n[connection]\nid=maburvm-%d\nuuid=%s\ntype=ethernet\nautoconnect=true\nautoconnect-priority=999\n\n[ethernet]\nmac-address=%s\n\n[ipv4]\nmethod=manual\n",
+		fmt.Fprintf(&b, "# Managed by MaburVM: rewritten when this server's addresses change in the panel.\n[connection]\nid=maburvm-%d\nuuid=%s\ntype=ethernet\nautoconnect=true\nautoconnect-priority=999\n\n[ethernet]\nmac-address=%s\n",
 			i, nmUUID(c.MAC), strings.ToUpper(c.MAC))
+		if i == 0 && n.MTU > 0 {
+			fmt.Fprintf(&b, "mtu=%d\n", n.MTU)
+		}
+		b.WriteString("\n[ipv4]\nmethod=manual\n")
 		if i > 0 {
 			for j, a := range c.Addresses {
 				fmt.Fprintf(&b, "address%d=%s/%d\n", j+1, a.Address, a.Prefix)
