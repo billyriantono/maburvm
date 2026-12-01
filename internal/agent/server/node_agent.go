@@ -1166,7 +1166,11 @@ func injectGuestConfig(diskPath, hostname string, vmCfg libvirt.VMConfig, rootPa
 	// images skip the module entirely via their baked NoCloud seed.
 	args = append(args,
 		"--mkdir", "/etc/cloud/cloud.cfg.d",
-		"--write", "/etc/cloud/cloud.cfg.d/99-maburvm-ssh.cfg:ssh_deletekeys: false\nssh_genkeytypes: []\n")
+		// disable_root: false — the images default to true, and cloud-init then
+		// rewrites root's authorized_keys (keys from the seed) behind a
+		// "Please login as the user ..." command, so the customer's key never
+		// logs in as root. Seen on every image but Debian 12.
+		"--write", "/etc/cloud/cloud.cfg.d/99-maburvm-ssh.cfg:ssh_deletekeys: false\nssh_genkeytypes: []\ndisable_root: false\n")
 
 	if hostname != "" {
 		args = append(args, "--hostname", hostname)
