@@ -20,13 +20,17 @@ import (
 // (isolated) and NAT networks bound to a node, it provisions a real libvirt
 // network on that node; "bridge" networks just reference an existing host bridge.
 type ManagedNetworkService struct {
+	db       *gorm.DB
 	repo     *repository.ManagedNetworkRepository
 	nodeRepo *repository.NodeRepository
+	// agent, when set, reaches a node's agent instead of agentClient (tests).
+	agent func(ctx context.Context, nodeID string) (pb.NodeAgentClient, context.Context, func(), error)
 }
 
 // NewManagedNetworkService creates a new ManagedNetworkService.
 func NewManagedNetworkService(db *gorm.DB) *ManagedNetworkService {
 	return &ManagedNetworkService{
+		db:       db,
 		repo:     repository.NewManagedNetworkRepository(db),
 		nodeRepo: repository.NewNodeRepository(db),
 	}
@@ -113,7 +117,7 @@ func (s *ManagedNetworkService) Delete(ctx context.Context, id string) error {
 }
 
 func (s *ManagedNetworkService) defineOnNode(ctx context.Context, nodeID string, net *models.ManagedNetwork) (string, error) {
-	client, authCtx, closeConn, err := s.agentClient(ctx, nodeID)
+	client, authCtx, closeConn, err := s.client(ctx, nodeID)
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +158,7 @@ func (s *ManagedNetworkService) undefineOnNode(ctx context.Context, nodeID, id s
 }
 
 func (s *ManagedNetworkService) undefineTypedOnNode(ctx context.Context, nodeID, id, netType string) error {
-	client, authCtx, closeConn, err := s.agentClient(ctx, nodeID)
+	client, authCtx, closeConn, err := s.client(ctx, nodeID)
 	if err != nil {
 		return err
 	}
@@ -197,4 +201,58 @@ func (s *ManagedNetworkService) agentClient(ctx context.Context, nodeID string) 
 	}
 	authCtx := metadata.NewOutgoingContext(ctx, metadata.New(map[string]string{"authorization": "Bearer " + node.Token}))
 	return pb.NewNodeAgentClient(conn), authCtx, func() { _ = conn.Close() }, nil
+}
+
+// ReconcileNodeVPCs sends every VPC whose home is a node to it again.
+// Creating a VPC is idempotent on the node and repairs what is missing, so
+// this is what puts a VPC back after a reboot wiped its namespace and bridge,
+// and what tells a newer agent about VPCs it should rebuild by itself at the
+// next boot. A VPC that is built on other nodes too is left to
+// SyncSpanningVPCs, which keeps all of its nodes in line together.
+func (s *ManagedNetworkService) ReconcileNodeVPCs(ctx context.Context, nodeID string) error {
+	nets, err := s.repo.List(ctx)
+	if err != nil {
+		return err
+	}
+	var spanning []string
+	s.db.WithContext(ctx).Model(&models.VPCNode{}).Distinct().Pluck("network_id", &spanning)
+	skip := map[string]bool{}
+	for _, id := range spanning {
+		skip[id] = true
+	}
+	var failed []string
+	// One connection for all of the node's VPCs, made when the first needs it.
+	var client pb.NodeAgentClient
+	var actx context.Context
+	for _, n := range nets {
+		if n.Type != NetworkTypeVPC || n.NodeID == nil || *n.NodeID != nodeID || skip[n.ID] {
+			continue
+		}
+		if client == nil {
+			c, cctx, closeConn, err := s.client(ctx, nodeID)
+			if err != nil {
+				return err
+			}
+			defer closeConn()
+			client, actx = c, cctx
+		}
+		req := &pb.VPCRequest{VpcId: n.ID, Subnet: n.Subnet, Gateway: n.Gateway, Create: true}
+		if n.VNI > 0 {
+			// It spanned once and is back on this node: its gateway keeps
+			// the MAC it had then, and no link.
+			st, err := loadVPCState(ctx, s.db, n)
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", n.ID, err))
+				continue
+			}
+			req = st.request(nodeID)
+		}
+		if _, err := configureVPCOn(actx, client, req); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", n.ID, err))
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("VPCs not re-applied: %v", failed)
+	}
+	return nil
 }

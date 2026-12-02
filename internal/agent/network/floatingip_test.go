@@ -21,6 +21,23 @@ func TestFloatingIPChainsAreSeparate(t *testing.T) {
 	}
 }
 
+// The exemption must match bridged frames only, whatever their addresses, and
+// end the nat pass: a rule naming an address or an interface would let some
+// bridged frame through to a source-keyed masquerade again.
+func TestBridgedNoNATRule(t *testing.T) {
+	got := strings.Join(bridgedNoNATRule(), " ")
+	if !strings.Contains(got, "-m physdev --physdev-is-bridged") || !strings.HasSuffix(got, "-j ACCEPT") {
+		t.Fatalf("rule = %q", got)
+	}
+	for _, f := range []string{"-s", "-d", "-i", "-o", "!"} {
+		for _, a := range bridgedNoNATRule() {
+			if a == f {
+				t.Fatalf("rule must not narrow by %s: %q", f, got)
+			}
+		}
+	}
+}
+
 func TestFloatingIPRules(t *testing.T) {
 	dnat := strings.Join(floatingDNATRule("203.0.113.10", "10.20.0.5"), " ")
 	if !strings.Contains(dnat, "-d 203.0.113.10/32") || !strings.Contains(dnat, "--to-destination 10.20.0.5") {

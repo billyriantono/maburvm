@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"net"
 	"reflect"
 	"regexp"
 
@@ -82,20 +83,15 @@ func uuidValidator(fl validator.FieldLevel) bool {
 
 // ipOrCidrValidator validates IP address or CIDR notation
 func ipOrCidrValidator(fl validator.FieldLevel) bool {
-	ipStr := fl.Field().String()
-	if ipStr == "" {
+	s := fl.Field().String()
+	if s == "" {
 		return true // empty is allowed
 	}
-
-	// Try to parse as IP
-	ip := regexp.MustCompile(`^(\d{1,3}\.){3}\d{1,3}$`)
-	if ip.MatchString(ipStr) {
+	if net.ParseIP(s) != nil {
 		return true
 	}
-
-	// Try to parse as CIDR
-	cidr := regexp.MustCompile(`^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$`)
-	return cidr.MatchString(ipStr)
+	_, _, err := net.ParseCIDR(s)
+	return err == nil
 }
 
 // bandwidthValidator validates bandwidth value (0 or positive integer)

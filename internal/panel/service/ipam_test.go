@@ -31,6 +31,10 @@ func setupIPAMServiceTestDB(t *testing.T) *gorm.DB {
 		orderable BOOLEAN NOT NULL DEFAULT 0,
 		delegated_prefix_len INTEGER,
 		link_prefix TEXT,
+		nat BOOLEAN NOT NULL DEFAULT 0,
+		rdns_zone TEXT NOT NULL DEFAULT '',
+		nameservers TEXT NOT NULL DEFAULT '',
+		dhcp BOOLEAN NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		deleted_at DATETIME
@@ -41,6 +45,7 @@ func setupIPAMServiceTestDB(t *testing.T) *gorm.DB {
 		vm_id TEXT NOT NULL UNIQUE,
 		prefix TEXT NOT NULL UNIQUE,
 		idx INTEGER NOT NULL,
+		extra_addresses TEXT NOT NULL DEFAULT '',
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE (pool_id, idx)
 	)`).Error)
@@ -60,6 +65,14 @@ func setupIPAMServiceTestDB(t *testing.T) *gorm.DB {
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		deleted_at DATETIME
+	)`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE vm_prefix_ptrs (
+		id TEXT PRIMARY KEY,
+		vm_id TEXT NOT NULL,
+		address TEXT NOT NULL UNIQUE,
+		rdns TEXT NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE ip_pool_nodes (
 		pool_id TEXT NOT NULL,
@@ -89,6 +102,26 @@ func TestIPAMServiceAllocateAddressAssignsFirstAvailable(t *testing.T) {
 	require.Equal(t, "192.0.2.10", allocated.Address)
 	require.Equal(t, models.IPAddressStatusAssigned, allocated.Status)
 	require.Equal(t, &vmID, allocated.VMID)
+}
+
+// While the overlay is enabled on a node, a pool over its range is refused:
+// the nodes route those addresses into their links.
+func TestIPAMServiceCreatePoolRefusesTheOverlayRange(t *testing.T) {
+	db := setupIPAMServiceTestDB(t)
+	svc := NewIPAMService(db, repository.NewIPAMRepository(db))
+	ctx := context.Background()
+	pool := func(cidr string) *CreateIPPoolRequest {
+		return &CreateIPPoolRequest{Name: cidr, Family: models.IPFamilyIPv4, CIDR: cidr, NAT: true}
+	}
+	_, err := svc.CreatePool(ctx, pool("100.96.0.0/28"))
+	require.NoError(t, err, "no node has the overlay: its range is free")
+
+	require.NoError(t, db.Exec(`CREATE TABLE overlay_nodes (node_id TEXT PRIMARY KEY, address TEXT)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO overlay_nodes VALUES ('n1', '100.96.0.1')`).Error)
+	_, err = svc.CreatePool(ctx, pool("100.96.0.0/25"))
+	require.ErrorContains(t, err, "overlay range 100.96.0.0/24")
+	_, err = svc.CreatePool(ctx, pool("100.97.0.0/28"))
+	require.NoError(t, err)
 }
 
 func TestIPAMServiceAllocateAddressReturnsNoAvailable(t *testing.T) {

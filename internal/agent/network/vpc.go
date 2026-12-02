@@ -5,6 +5,8 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+
+	"github.com/maburvm/panel/internal/agent/overlay"
 )
 
 // A tenant VPC on a node is three things:
@@ -66,6 +68,18 @@ func vpcIntVeth(id8 string) string {
 	return "mvi" + id8
 }                                 // root side, enslaved to the bridge
 func vpcUpVeth(id8 string) string { return "mvu" + id8 } // root side of the uplink link
+
+// vpcVXLAN is the VPC's link to the other nodes that host it, a port of its
+// bridge; it exists only while the VPC has VMs on more than one node.
+func vpcVXLAN(id8 string) string { return overlay.VPCLinkPrefix + id8 }
+
+// VPCLinkNames are the names a VPC's link to other nodes is built from: its
+// router namespace, guest bridge, the bridge port the namespace is behind,
+// and the VXLAN interface. ok is false for an id that gives no usable names.
+func VPCLinkNames(vpcID string) (netns, bridge, gatewayPort, vxlan string, ok bool) {
+	id8 := vpcShortID(vpcID)
+	return vpcNetns(id8), vpcBridge(id8), vpcIntVeth(id8), vpcVXLAN(id8), len(id8) >= 4
+}
 
 // validateVPC rejects a subnet the platform cannot safely host.
 func validateVPC(subnet, gateway string) (*net.IPNet, error) {
@@ -191,6 +205,11 @@ func (nm *NATManager) CreateVPC(vpcID, subnet, gateway string) (string, error) {
 	if err := nm.ensureVPCHostNAT(hostIP, id8); err != nil {
 		return "", err
 	}
+	// Keeps the node's own NAT off this network's bridged frames (see
+	// bridgedNoNATRule); a node that never had a floating IP lacks the chain.
+	if err := nm.ensureFloatingChains(); err != nil {
+		return "", err
+	}
 
 	return br, nil
 }
@@ -215,6 +234,7 @@ func (nm *NATManager) DeleteVPC(vpcID string) error {
 	_ = run("ip", "link", "del", vpcIntVeth(id8))
 	_ = run("ip", "link", "del", vpcUpVeth(id8))
 	_ = run("ip", "link", "del", vpcExtVeth(id8))
+	_ = run("ip", "link", "del", vpcVXLAN(id8))
 	_ = run("ip", "link", "del", vpcBridge(id8))
 	if hostIP != "" {
 		_ = nm.ipt.Delete(NATTable, VPCPostChain, vpcHostNATRule(hostIP, id8)...)

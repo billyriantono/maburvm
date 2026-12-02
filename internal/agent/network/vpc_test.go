@@ -13,7 +13,7 @@ func TestVPCNamesFitKernelLimit(t *testing.T) {
 	if len(id8) != 8 {
 		t.Fatalf("short id = %q, want 8 chars", id8)
 	}
-	for _, n := range []string{vpcBridge(id8), vpcIntVeth(id8), vpcUpVeth(id8)} {
+	for _, n := range []string{vpcBridge(id8), vpcIntVeth(id8), vpcUpVeth(id8), vpcVXLAN(id8)} {
 		// The veth peers get a "p" suffix, so budget one extra byte.
 		if len(n)+1 > 15 {
 			t.Errorf("interface name %q (+peer suffix) exceeds IFNAMSIZ", n)
